@@ -689,11 +689,26 @@ mod auth {
         assert_eq!(links_eventually(&db, &email, 1).await, 1);
 
         // Opening such a link while signed in gives a new session for the same user.
-        let (_, cookie) = open(&s, &link(&db, &email, Duration::minutes(15)).await).await;
-        let fresh = session(&cookie.expect("fresh session cookie"));
+        let secret = link(&db, &email, Duration::minutes(15)).await;
+        let page = s
+            .get(&format!("/auth/magic/{secret}"))
+            .add_header("cookie", old.as_str())
+            .await;
+        page.assert_status_ok();
+        assert!(page.text().contains(r#"action="/auth/magic""#));
+        let res = s
+            .post("/auth/magic")
+            .add_header("origin", "http://localhost:8080")
+            .add_header("cookie", old.as_str())
+            .form(&[("token", secret.as_str())])
+            .await;
+        assert_eq!(res.status_code(), 303);
+        let fresh = session(res.header("set-cookie").to_str().unwrap());
         assert_ne!(fresh, old);
         let me = s.get("/auth/me").add_header("cookie", fresh).await;
         assert_eq!(me.json::<Value>()["email"], email);
+        let old_me = s.get("/auth/me").add_header("cookie", old).await;
+        assert_eq!(old_me.json::<Value>()["email"], email);
     }
 
     #[tokio::test]
@@ -715,6 +730,65 @@ mod auth {
         assert!(cookie.is_some());
         let junk = s.get("/auth/magic/%3Cscript%3E").await;
         assert_eq!(junk.status_code(), 303);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_link_page_names_the_account_and_cannot_be_framed() {
+        let (s, db) = server_where(|_| {}).await;
+        let email = unique_email();
+        let secret = link(&db, &email, Duration::minutes(15)).await;
+        let page = s.get(&format!("/auth/magic/{secret}")).await;
+        page.assert_status_ok();
+        let html = page.text();
+        assert!(html.contains(&email), "{html}");
+        assert_eq!(page.header("x-frame-options"), "DENY");
+        let csp = page
+            .header("content-security-policy")
+            .to_str()
+            .expect("content security policy")
+            .to_owned();
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_link_cannot_switch_a_signed_in_browser_to_another_account() {
+        let (s, db) = server_where(|_| {}).await;
+        let (first, second) = (unique_email(), unique_email());
+        let (_, cookie) = open(&s, &link(&db, &first, Duration::minutes(15)).await).await;
+        let current = session(&cookie.expect("session cookie"));
+        let secret = link(&db, &second, Duration::minutes(15)).await;
+
+        let page = s
+            .get(&format!("/auth/magic/{secret}"))
+            .add_header("cookie", current.as_str())
+            .await;
+        let html = page.text();
+        assert_eq!(page.status_code(), 409, "{html}");
+        assert!(html.contains(&first) && html.contains(&second), "{html}");
+        assert!(!html.contains(r#"action="/auth/magic""#), "{html}");
+
+        let redeem = s
+            .post("/auth/magic")
+            .add_header("origin", "http://localhost:8080")
+            .add_header("cookie", current.as_str())
+            .form(&[("token", secret.as_str())])
+            .await;
+        assert_eq!(redeem.status_code(), 409);
+        let html = redeem.text();
+        assert!(html.contains(&first) && html.contains(&second), "{html}");
+        assert!(!html.contains(r#"action="/auth/magic""#), "{html}");
+        assert_eq!(redeem.header("x-frame-options"), "DENY");
+        assert!(redeem.maybe_header("set-cookie").is_none());
+        assert_eq!(
+            links(&db, &second).await,
+            1,
+            "a refused switch leaves the link"
+        );
+        assert!(user(&db, &second).await.is_none());
+        let me = s.get("/auth/me").add_header("cookie", current).await;
+        assert_eq!(me.json::<Value>()["email"], first);
     }
 
     #[tokio::test]
