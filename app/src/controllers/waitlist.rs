@@ -514,12 +514,13 @@ pub struct AdminWaitlist {
     pub signups: Vec<AdminSignup>,
 }
 
-/// Whether `email` is in `ADMIN_EMAILS`.
+/// Whether `email` is in `ADMIN_EMAILS` or is `OWNER_EMAIL`: the person who set an install up
+/// (the Railway template sets only `OWNER_EMAIL`) can always reach its admin console.
 pub(crate) fn is_admin(app: &AppState, email: &str) -> bool {
-    app.admin_emails.iter().any(|a| a == email)
+    app.admin_emails.iter().any(|a| a == email) || app.owner_email.as_deref() == Some(email)
 }
 
-/// Every signup with whether it is verified, for a user in `ADMIN_EMAILS` signed in with the
+/// Every signup with whether it is verified, for a user in `ADMIN_EMAILS` (or `OWNER_EMAIL`) signed in with the
 /// session cookie (API tokens do not reach it).
 #[utoipa::path(get, path = "/admin/waitlist", tag = "admin",
     security(("session" = [])), params(AdminQuery),

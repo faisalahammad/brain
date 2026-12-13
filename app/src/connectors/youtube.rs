@@ -19,6 +19,7 @@ use super::{
     bluesky::PostError,
     google::{AUTH_URL, TOKEN_URL},
 };
+use crate::provider_apps::Creds;
 
 const API_URL: &str = "https://www.googleapis.com";
 /// Upload, read the channel, and delete a video (which needs `youtube.force-ssl`).
@@ -80,7 +81,7 @@ impl Options {
 pub struct YouTube {
     /// `(client id, client secret)`; connecting and refreshing need them, calls with a live
     /// access token do not.
-    app: Option<(String, String)>,
+    app: Creds,
     /// Tests point these at a mock.
     pub auth_url: String,
     pub token_url: String,
@@ -244,7 +245,7 @@ impl YouTube {
             .build()
             .map_err(|e| format!("http client: {e}"))?;
         Ok(Self {
-            app,
+            app: Creds::new(app),
             auth_url: AUTH_URL.into(),
             token_url: TOKEN_URL.into(),
             api_url: API_URL.into(),
@@ -256,9 +257,14 @@ impl YouTube {
         })
     }
 
+    /// The credentials' cell, shared with `ProviderApps`, which swaps it when an admin saves them.
+    pub fn app_cell(&self) -> Creds {
+        self.app.clone()
+    }
+
     /// Whether the client id and secret are set, so channels can be connected.
     pub fn configured(&self) -> bool {
-        self.app.is_some()
+        self.app.get().is_some()
     }
 
     /// Where `GET /connections/youtube/redirect` sends the browser; `None` when not configured.
@@ -267,7 +273,7 @@ impl YouTube {
     /// signed-in account's own channel), and
     /// `include_granted_scopes=false` keeps the sign-in scopes out of this grant.
     pub fn authorize_url(&self, redirect_uri: &str, state: &str) -> Option<String> {
-        let (id, _) = self.app.as_ref()?;
+        let (id, _) = self.app.get()?;
         let params = [
             ("response_type", "code"),
             ("client_id", id.as_str()),
@@ -313,7 +319,7 @@ impl YouTube {
     }
 
     async fn token(&self, form: &[(&str, &str)], step: &str) -> Result<Token, PostError> {
-        let Some((id, secret)) = &self.app else {
+        let Some((id, secret)) = self.app.get() else {
             return Err(failed("YouTube is not set up."));
         };
         let mut form = form.to_vec();

@@ -69,6 +69,11 @@ where
     }
     publish::set_drain(config.publish_drain);
     let state = AppState::new(db, &config);
+    // The apps saved in the admin console replace the environment's, so a connect works from the
+    // first request. A failed read leaves the environment's in force; the scheduler tries again.
+    if let Err(e) = state.provider_apps.load(&state.db).await {
+        tracing::warn!(error = %e, "saved social apps not read at start");
+    }
     scheduler::spawn(state.clone());
     let app = make(state, config.clone()).await?;
     let listener = listen(config.port).await?;

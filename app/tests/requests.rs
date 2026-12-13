@@ -55816,6 +55816,9 @@ mod admin_console {
             (Method::POST, "/v1/admin/waitlist-invites".to_owned()),
             (Method::GET, "/v1/admin/settings/signup".to_owned()),
             (Method::PUT, "/v1/admin/settings/signup".to_owned()),
+            (Method::GET, "/v1/admin/settings/apps".to_owned()),
+            (Method::PUT, "/v1/admin/settings/apps/x".to_owned()),
+            (Method::DELETE, "/v1/admin/settings/apps/x".to_owned()),
             (
                 Method::POST,
                 format!("/v1/admin/teams/{}/credits", uuid::Uuid::nil()),
@@ -56791,6 +56794,617 @@ mod admin_console {
         c.done().await;
     }
 
+    // The social apps: the credentials of the apps registered at each network, set from the
+    // console instead of the environment.
+    const APPS: &str = "/v1/admin/settings/apps";
+    const SECRET: &str = "s3cr3t-value-never-shown";
+
+    fn app_of<'a>(list: &'a Value, provider: &str) -> &'a Value {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == provider)
+            .unwrap_or_else(|| panic!("{provider} in {list}"))
+    }
+
+    fn app_x(id: &str, secret: &str) -> socialreins_brain::connectors::x::X {
+        socialreins_brain::connectors::x::X::new(Some((id.into(), secret.into()))).unwrap()
+    }
+
+    /// Where a connect redirect goes: the network's page, or back to the web app with an error.
+    async fn connect_location(c: &Console, provider: &str, cookie: &str) -> String {
+        let res = c
+            .req(
+                Method::GET,
+                &format!("/connections/{provider}/redirect"),
+                cookie,
+            )
+            .await;
+        assert_eq!(res.status_code(), 303, "{}", res.text());
+        res.header("location").to_str().unwrap().to_owned()
+    }
+
+    async fn stored(c: &Console, provider: &str) -> Option<Vec<u8>> {
+        let row =
+            c.db.query_one_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::Postgres,
+                "SELECT client_secret FROM provider_apps WHERE provider = $1",
+                [provider.into()],
+            ))
+            .await
+            .unwrap()?;
+        Some(row.try_get("", "client_secret").unwrap())
+    }
+
+    fn save(c: &Console, cookie: &str, provider: &str, body: Value) -> TestRequest {
+        c.req(Method::PUT, &format!("{APPS}/{provider}"), cookie)
+            .json(&body)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn social_apps_list_each_network_with_where_to_register_it() {
+        let c = console(|c| c.x = app_x("env-id", "env-secret")).await;
+        let admin = c.admin().await;
+        let list = c.get(APPS, &admin).await;
+        let names: Vec<&str> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["provider"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "meta",
+                "threads",
+                "linkedin",
+                "x",
+                "tiktok",
+                "pinterest",
+                "google"
+            ]
+        );
+        // The server's own settings count, and their id shows, never their secret.
+        let x = app_of(&list, "x");
+        assert_eq!(x["name"], "X");
+        assert_eq!(x["configured"], true);
+        assert_eq!(x["source"], "env");
+        assert_eq!(x["client_id"], "env-id");
+        assert_eq!(x["has_secret"], true);
+        assert!(!list.to_string().contains("env-secret"));
+        // Nothing set up for the rest.
+        let meta = app_of(&list, "meta");
+        assert_eq!(meta["configured"], false);
+        assert_eq!(meta["source"], "none");
+        assert_eq!(meta["client_id"], Value::Null);
+        assert_eq!(meta["has_secret"], false);
+        assert_eq!(meta["id_label"], "App ID");
+        assert_eq!(meta["secret_label"], "App secret");
+        assert_eq!(app_of(&list, "tiktok")["id_label"], "Client key");
+        assert_eq!(
+            meta["redirect_uri"],
+            "http://localhost:8080/connect/meta/callback"
+        );
+        assert_eq!(
+            meta["extra"],
+            json!([{"name": "webhook_verify_token",
+                    "label": "Webhook verify token (optional)", "set": false}])
+        );
+        assert_eq!(x["extra"], json!([]));
+        for p in list.as_array().unwrap() {
+            let docs = p["docs_url"].as_str().unwrap();
+            assert!(docs.starts_with("https://"), "{docs}");
+            assert_eq!(p["redirect_uri"], p["redirect_uris"][0]);
+        }
+        // Google's one app also signs people in.
+        assert_eq!(
+            app_of(&list, "google")["redirect_uris"],
+            json!([
+                "http://localhost:8080/connect/youtube/callback",
+                "http://localhost:8080/auth/google/callback"
+            ])
+        );
+        c.done().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn saving_an_app_in_the_console_applies_it_without_a_restart() {
+        let c = console(|_| {}).await;
+        let admin = c.admin().await;
+        let configured = |list: &Value, p: &str| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["provider"] == p)
+                .unwrap()["configured"]
+                .clone()
+        };
+        let before = c.get("/v1/connections/providers", &admin).await;
+        assert_eq!(configured(&before, "x"), false);
+        let to = connect_location(&c, "x", &admin).await;
+        assert!(to.contains("connect_error=not_configured"), "{to}");
+
+        let saved = save(
+            &c,
+            &admin,
+            "x",
+            json!({"client_id": "  saved-id  ", "client_secret": SECRET}),
+        )
+        .await;
+        saved.assert_status_ok();
+        assert!(!saved.text().contains(SECRET), "never in the answer");
+        let body = saved.json::<Value>();
+        assert_eq!(body["provider"], "x");
+        assert_eq!(body["configured"], true);
+        assert_eq!(body["source"], "saved");
+        assert_eq!(body["client_id"], "saved-id");
+        assert_eq!(body["has_secret"], true);
+
+        let list = c.s.get(APPS).add_header("cookie", admin.as_str()).await;
+        assert!(!list.text().contains(SECRET), "never in the list");
+        assert_eq!(app_of(&list.json::<Value>(), "x"), &body);
+        let after = c.get("/v1/connections/providers", &admin).await;
+        assert_eq!(configured(&after, "x"), true);
+        assert_eq!(configured(&after, "meta"), false, "only the one saved");
+        let to = connect_location(&c, "x", &admin).await;
+        assert!(to.starts_with("https://x.com/i/oauth2/authorize?"), "{to}");
+        let query: std::collections::HashMap<_, _> = reqwest::Url::parse(&to)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(query["client_id"], "saved-id");
+        assert_eq!(
+            query["redirect_uri"],
+            "http://localhost:8080/connect/x/callback"
+        );
+        c.done().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_secret_is_sealed_in_the_database_and_kept_when_only_the_id_changes() {
+        let c = console(|_| {}).await;
+        let admin = c.admin().await;
+        let cipher = {
+            let key = std::env::var("ENCRYPTION_KEY").unwrap();
+            socialreins_core::crypto::Cipher::from_base64(&key).unwrap()
+        };
+        save(
+            &c,
+            &admin,
+            "x",
+            json!({"client_id": "one", "client_secret": SECRET}),
+        )
+        .await
+        .assert_status_ok();
+        let sealed = stored(&c, "x").await.unwrap();
+        assert!(
+            !sealed.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()),
+            "not plaintext"
+        );
+        assert_eq!(cipher.decrypt(&sealed).unwrap(), SECRET.as_bytes());
+
+        // Only the id changes: the secret stays, whether it is left out or blank.
+        for (id, body) in [
+            ("two", json!({"client_id": "two"})),
+            (
+                "three",
+                json!({"client_id": "three", "client_secret": "  "}),
+            ),
+        ] {
+            let res = save(&c, &admin, "x", body).await;
+            res.assert_status_ok();
+            assert_eq!(res.json::<Value>()["client_id"], id);
+            assert_eq!(stored(&c, "x").await.unwrap(), sealed);
+            let to = connect_location(&c, "x", &admin).await;
+            assert!(to.contains(&format!("client_id={id}")), "{to}");
+        }
+        // A new secret replaces it.
+        save(
+            &c,
+            &admin,
+            "x",
+            json!({"client_id": "four", "client_secret": "new-one"}),
+        )
+        .await
+        .assert_status_ok();
+        let renewed = stored(&c, "x").await.unwrap();
+        assert_ne!(renewed, sealed);
+        assert_eq!(cipher.decrypt(&renewed).unwrap(), b"new-one");
+        c.done().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn social_app_saves_are_checked() {
+        let c = console(|_| {}).await;
+        let admin = c.admin().await;
+        let long = |n: usize| "a".repeat(n);
+        let cases = [
+            (
+                "x",
+                json!({"client_id": "", "client_secret": "s"}),
+                "invalid_client_id",
+            ),
+            (
+                "x",
+                json!({"client_id": " ", "client_secret": "s"}),
+                "invalid_client_id",
+            ),
+            (
+                "x",
+                json!({"client_id": "two words", "client_secret": "s"}),
+                "invalid_client_id",
+            ),
+            (
+                "x",
+                json!({"client_id": long(201), "client_secret": "s"}),
+                "invalid_client_id",
+            ),
+            (
+                "x",
+                json!({"client_id": "a", "client_secret": long(501)}),
+                "invalid_client_secret",
+            ),
+            (
+                "x",
+                json!({"client_id": "a", "client_secret": "a\nb"}),
+                "invalid_client_secret",
+            ),
+            // Nothing saved yet, so there is no secret to keep.
+            ("x", json!({"client_id": "a"}), "client_secret_required"),
+            (
+                "x",
+                json!({"client_id": "a", "client_secret": "s", "extra": "t"}),
+                "invalid_extra",
+            ),
+            (
+                "meta",
+                json!({"client_id": "a", "client_secret": "s", "extra": "two words"}),
+                "invalid_extra",
+            ),
+            (
+                "meta",
+                json!({"client_id": "a", "client_secret": "s", "extra": long(201)}),
+                "invalid_extra",
+            ),
+            ("x", json!({"client_secret": "s"}), "invalid_body"),
+        ];
+        for (provider, body, code) in cases {
+            let res = save(&c, &admin, provider, body.clone()).await;
+            assert_eq!(error_of(&res), (422, code.into()), "{provider} {body}");
+        }
+        for provider in ["myspace", "bluesky", "mastodon", "telegram", "youtube"] {
+            let res = save(
+                &c,
+                &admin,
+                provider,
+                json!({"client_id": "a", "client_secret": "s"}),
+            )
+            .await;
+            assert_eq!(error_of(&res), (404, "not_found".into()), "{provider}");
+            let res = c
+                .req(Method::DELETE, &format!("{APPS}/{provider}"), &admin)
+                .await;
+            assert_eq!(error_of(&res), (404, "not_found".into()), "{provider}");
+        }
+        let list = c.get(APPS, &admin).await;
+        assert!(
+            list.as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["source"] == "none"),
+            "refused saves change nothing"
+        );
+        assert!(stored(&c, "x").await.is_none());
+
+        // Saving and removing need a sign-in from the last 10 minutes; reading does not.
+        save(
+            &c,
+            &admin,
+            "x",
+            json!({"client_id": "a", "client_secret": "s"}),
+        )
+        .await
+        .assert_status_ok();
+        c.sql("UPDATE sessions SET created_at = now() - interval '11 minutes'")
+            .await;
+        let stale = save(
+            &c,
+            &admin,
+            "x",
+            json!({"client_id": "b", "client_secret": "s"}),
+        )
+        .await;
+        assert_eq!(error_of(&stale), (403, "reauth_required".into()));
+        let stale = c.req(Method::DELETE, &format!("{APPS}/x"), &admin).await;
+        assert_eq!(error_of(&stale), (403, "reauth_required".into()));
+        assert_eq!(app_of(&c.get(APPS, &admin).await, "x")["client_id"], "a");
+        c.done().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn removing_a_saved_app_falls_back_to_the_servers_settings() {
+        let c = console(|c| c.x = app_x("env-id", "env-secret")).await;
+        let admin = c.admin().await;
+        let path = format!("{APPS}/x");
+        save(
+            &c,
+            &admin,
+            "x",
+            json!({"client_id": "saved-id", "client_secret": SECRET}),
+        )
+        .await
+        .assert_status_ok();
+        assert!(connect_location(&c, "x", &admin)
+            .await
+            .contains("client_id=saved-id"));
+
+        let res = c.req(Method::DELETE, &path, &admin).await;
+        res.assert_status_ok();
+        let body = res.json::<Value>();
+        assert_eq!(
+            (body["source"].as_str(), body["client_id"].as_str()),
+            (Some("env"), Some("env-id"))
+        );
+        assert!(stored(&c, "x").await.is_none());
+        assert!(connect_location(&c, "x", &admin)
+            .await
+            .contains("client_id=env-id"));
+        // Again: nothing to remove, still fine.
+        c.req(Method::DELETE, &path, &admin)
+            .await
+            .assert_status_ok();
+
+        // With no server settings either, the network is off again.
+        let meta = format!("{APPS}/meta");
+        save(
+            &c,
+            &admin,
+            "meta",
+            json!({"client_id": "m", "client_secret": SECRET}),
+        )
+        .await
+        .assert_status_ok();
+        let res = c.req(Method::DELETE, &meta, &admin).await;
+        assert_eq!(res.json::<Value>()["source"], "none");
+        assert_eq!(res.json::<Value>()["configured"], false);
+        let to = connect_location(&c, "meta", &admin).await;
+        assert!(to.contains("connect_error=not_configured"), "{to}");
+        let list = c.get("/v1/connections/providers", &admin).await;
+        let meta = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "meta")
+            .unwrap();
+        assert_eq!(meta["configured"], false);
+        c.done().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_saved_meta_app_turns_on_its_webhook_without_a_restart() {
+        let c = console(|_| {}).await;
+        let admin = c.admin().await;
+        let hook = |token: &str| {
+            c.s.get(&format!(
+                "/webhooks/meta?hub.mode=subscribe&hub.verify_token={token}&hub.challenge=abc123"
+            ))
+        };
+        assert_eq!(hook("tok").await.status_code(), 404, "off until set up");
+        assert_eq!(c.s.post("/webhooks/meta").await.status_code(), 404);
+
+        let res = save(
+            &c,
+            &admin,
+            "meta",
+            json!({"client_id": "mid", "client_secret": SECRET, "extra": "tok"}),
+        )
+        .await;
+        res.assert_status_ok();
+        assert!(!res.text().contains("tok\""), "the token is not given back");
+        assert_eq!(res.json::<Value>()["extra"][0]["set"], true);
+        let handshake = hook("tok").await;
+        assert_eq!(handshake.status_code(), 200);
+        assert_eq!(handshake.text(), "abc123");
+        assert_eq!(hook("other").await.status_code(), 403);
+        assert_eq!(
+            c.s.post("/webhooks/meta").await.status_code(),
+            403,
+            "set up now: an unsigned delivery is refused, not unknown"
+        );
+
+        // Leaving the token out keeps it; an empty one clears it.
+        save(&c, &admin, "meta", json!({"client_id": "mid2"}))
+            .await
+            .assert_status_ok();
+        assert_eq!(hook("tok").await.status_code(), 200);
+        let cleared = save(
+            &c,
+            &admin,
+            "meta",
+            json!({"client_id": "mid2", "extra": ""}),
+        )
+        .await;
+        assert_eq!(cleared.json::<Value>()["extra"][0]["set"], false);
+        assert_eq!(hook("tok").await.status_code(), 404);
+        c.done().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_saved_google_app_serves_sign_in_and_youtube_at_once() {
+        let c = console(|_| {}).await;
+        let admin = c.admin().await;
+        let public =
+            || async { c.s.get("/auth/providers").await.json::<Value>()["google"].clone() };
+        assert_eq!(public().await, false);
+        assert_eq!(c.s.get("/auth/google/start").await.status_code(), 404);
+
+        let res = save(
+            &c,
+            &admin,
+            "google",
+            json!({"client_id": "gid", "client_secret": SECRET}),
+        )
+        .await;
+        res.assert_status_ok();
+        assert_eq!(public().await, true, "sign-in follows");
+        let start = c.s.get("/auth/google/start").await;
+        assert_eq!(start.status_code(), 303);
+        let to = start.header("location").to_str().unwrap().to_owned();
+        assert!(to.starts_with("https://accounts.google.com/"), "{to}");
+        assert!(to.contains("client_id=gid"), "{to}");
+        let youtube = connect_location(&c, "youtube", &admin).await;
+        assert!(
+            youtube.starts_with("https://accounts.google.com/"),
+            "{youtube}"
+        );
+        assert!(youtube.contains("client_id=gid"), "{youtube}");
+        let list = c.get("/v1/connections/providers", &admin).await;
+        let yt = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == "youtube")
+            .unwrap();
+        assert_eq!(yt["configured"], true);
+
+        let res = c
+            .req(Method::DELETE, &format!("{APPS}/google"), &admin)
+            .await;
+        res.assert_status_ok();
+        assert_eq!(public().await, false);
+        assert_eq!(c.s.get("/auth/google/start").await.status_code(), 404);
+        let youtube = connect_location(&c, "youtube", &admin).await;
+        assert!(
+            youtube.contains("connect_error=not_configured"),
+            "{youtube}"
+        );
+        c.done().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn another_replica_follows_a_save_and_a_removal_at_its_next_refresh() {
+        let c = console(|_| {}).await;
+        let admin = c.admin().await;
+        // A second process over the same database, started with the server's settings for X.
+        let mut config = Config::from_env().unwrap();
+        config.x = app_x("env-id", "env-secret");
+        let other = AppState::new(c.db.clone(), &config);
+        let x_id = |state: &AppState| {
+            let url = state.x.authorize_url("http://r.test/cb", "s", "c", false);
+            reqwest::Url::parse(&url.expect("X is set up"))
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "client_id")
+                .map(|(_, v)| v.into_owned())
+        };
+        other.provider_apps.load(&other.db).await.unwrap();
+        assert_eq!(
+            x_id(&other).as_deref(),
+            Some("env-id"),
+            "nothing saved: the environment"
+        );
+
+        for (provider, body) in [
+            (
+                "x",
+                json!({"client_id": "saved-id", "client_secret": SECRET}),
+            ),
+            (
+                "meta",
+                json!({"client_id": "m", "client_secret": SECRET, "extra": "tok"}),
+            ),
+            ("google", json!({"client_id": "g", "client_secret": SECRET})),
+        ] {
+            save(&c, &admin, provider, body).await.assert_status_ok();
+        }
+        // Until its refresh it still holds the old values.
+        assert_eq!(x_id(&other).as_deref(), Some("env-id"));
+        assert!(!other.meta.configured() && other.google.get().is_none());
+        other.provider_apps.load(&other.db).await.unwrap();
+        assert_eq!(x_id(&other).as_deref(), Some("saved-id"));
+        assert!(other.meta.configured());
+        assert_eq!(other.meta.verify_token().as_deref(), Some("tok"));
+        assert_eq!(other.google.get().unwrap().client_id, "g");
+        assert!(other.youtube.configured());
+
+        // A removal elsewhere puts the environment back, and turns the rest off.
+        for provider in ["x", "meta", "google"] {
+            let res = c
+                .req(Method::DELETE, &format!("{APPS}/{provider}"), &admin)
+                .await;
+            res.assert_status_ok();
+        }
+        other.provider_apps.load(&other.db).await.unwrap();
+        assert_eq!(x_id(&other).as_deref(), Some("env-id"));
+        assert!(!other.meta.configured() && other.meta.verify_token().is_none());
+        assert!(other.google.get().is_none() && !other.youtube.configured());
+
+        // A saved row this process cannot open (another ENCRYPTION_KEY) never breaks it: the
+        // server's settings stay in force, and the console still lists the row as saved.
+        save(
+            &c,
+            &admin,
+            "x",
+            json!({"client_id": "saved-id", "client_secret": SECRET}),
+        )
+        .await
+        .assert_status_ok();
+        c.sql("UPDATE provider_apps SET client_secret = '\\x00'")
+            .await;
+        other.provider_apps.load(&other.db).await.unwrap();
+        assert_eq!(x_id(&other).as_deref(), Some("env-id"));
+        assert_eq!(app_of(&c.get(APPS, &admin).await, "x")["source"], "saved");
+        c.done().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn owner_email_is_an_admin_too() {
+        let owner = unique_email();
+        let c = console(|c| c.owner_email = Some(owner.clone())).await;
+        let boss = c.sign_in(&owner).await.expect("the owner signs up");
+        assert_eq!(c.get("/auth/me", &boss).await["is_admin"], true);
+        for path in ["/v1/admin/overview", "/v1/admin/waitlist", APPS] {
+            let res = c.req(Method::GET, path, &boss).await;
+            assert_eq!(res.status_code(), 200, "{path}");
+        }
+        let users = c.get("/v1/admin/users", &boss).await;
+        let me = users["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["email"] == owner.as_str())
+            .unwrap();
+        assert_eq!(me["is_admin"], true);
+        save(
+            &c,
+            &boss,
+            "x",
+            json!({"client_id": "a", "client_secret": "s"}),
+        )
+        .await
+        .assert_status_ok();
+        // ADMIN_EMAILS still works, and a stranger is neither.
+        let admin = c.admin().await;
+        assert_eq!(c.get("/auth/me", &admin).await["is_admin"], true);
+        let stranger = c.sign_in(&unique_email()).await.unwrap();
+        assert_eq!(c.get("/auth/me", &stranger).await["is_admin"], false);
+        for path in ["/v1/admin/overview", APPS] {
+            let res = c.req(Method::GET, path, &stranger).await;
+            assert_eq!(error_of(&res), (403, "forbidden".into()), "{path}");
+        }
+        c.done().await;
+    }
+
     #[tokio::test]
     #[serial]
     async fn openapi_documents_the_console() {
@@ -56807,6 +57421,9 @@ mod admin_console {
             ("/admin/waitlist-invites", "post"),
             ("/admin/settings/signup", "get"),
             ("/admin/settings/signup", "put"),
+            ("/admin/settings/apps", "get"),
+            ("/admin/settings/apps/{provider}", "put"),
+            ("/admin/settings/apps/{provider}", "delete"),
         ] {
             assert!(doc["paths"][path][method].is_object(), "{path}");
         }

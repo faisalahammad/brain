@@ -5,7 +5,13 @@ use sea_orm::DatabaseConnection;
 use socialreins_core::crypto::Cipher;
 use webauthn_rs::Webauthn;
 
-use crate::{config::Config, connectors::bluesky::Bluesky, mail::Mailer, rate_limit::RateLimiter};
+use crate::{
+    config::Config,
+    connectors::bluesky::Bluesky,
+    mail::Mailer,
+    provider_apps::{Live, ProviderApps, Wiring},
+    rate_limit::RateLimiter,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -67,8 +73,11 @@ pub struct AppState {
     pub mailer: Mailer,
     pub cipher: Arc<Cipher>,
     pub bluesky: Bluesky,
-    pub providers: Vec<(&'static str, bool)>,
-    pub google: Option<crate::connectors::google::Google>,
+    /// Google sign-in: the Google app, which the admin console can swap while the server runs
+    /// (`provider_apps`).
+    pub google: crate::provider_apps::Live<Option<crate::connectors::google::Google>>,
+    /// The apps saved in the admin console, applied to the connectors (`provider_apps.rs`).
+    pub provider_apps: crate::provider_apps::ProviderApps,
     pub webhooks: crate::webhooks::Webhooks,
     pub turnstile: Option<crate::turnstile::Turnstile>,
     /// `WEB_SERVER_KEY`: the web server's key for `X-Web-Key` (`is_web_server`).
@@ -140,7 +149,40 @@ impl AppState {
         same(&hash(got), &hash(want))
     }
 
+    /// Every provider and whether an account of it can be connected now: Bluesky, Mastodon
+    /// (registered on each server as it is first connected) and Telegram (the team's own bot)
+    /// always, the others once their app is set up, from the environment or the admin console
+    /// (`provider_apps`), so this follows a save at once.
+    pub fn providers(&self) -> Vec<(&'static str, bool)> {
+        vec![
+            ("bluesky", true),
+            ("meta", self.meta.configured()),
+            ("threads", self.threads.configured()),
+            ("linkedin", self.linkedin.configured()),
+            ("x", self.x.configured()),
+            ("tiktok", self.tiktok.configured()),
+            ("youtube", self.youtube.configured()),
+            ("pinterest", self.pinterest.configured()),
+            ("mastodon", true),
+            ("telegram", true),
+        ]
+    }
+
     pub fn new(db: DatabaseConnection, config: &Config) -> Self {
+        let google = Live::new(config.google.clone());
+        let provider_apps = ProviderApps::new(
+            config.cipher.clone(),
+            Wiring {
+                meta: (config.meta.app_cell(), config.meta.webhook_cell()),
+                threads: (config.threads.app_cell(), config.threads.webhook_cell()),
+                linkedin: config.linkedin.app_cell(),
+                x: config.x.app_cell(),
+                tiktok: config.tiktok.app_cell(),
+                pinterest: config.pinterest.app_cell(),
+                youtube: config.youtube.app_cell(),
+                google: google.clone(),
+            },
+        );
         Self {
             db,
             git_commit: config.git_commit.clone(),
@@ -174,8 +216,8 @@ impl AppState {
             mailer: config.mailer.clone(),
             cipher: config.cipher.clone(),
             bluesky: config.bluesky.clone(),
-            providers: config.providers.clone(),
-            google: config.google.clone(),
+            google,
+            provider_apps,
             webhooks: crate::webhooks::Webhooks::default(),
             turnstile: config.turnstile.clone(),
             web_server_key: config.web_server_key.clone(),

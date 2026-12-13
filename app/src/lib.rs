@@ -31,6 +31,7 @@ pub mod pictures;
 pub mod playlists;
 pub mod post_events;
 pub mod post_mail;
+pub mod provider_apps;
 pub mod publish;
 pub mod rate_limit;
 pub mod repeat;

@@ -1,7 +1,8 @@
-//! The site admin console, `/v1/admin/*`: totals, users, teams, waitlist approval and the
-//! sign-up rules. Only for a user in `ADMIN_EMAILS` signed in with the session cookie (API tokens
+//! The site admin console, `/v1/admin/*`: totals, users, teams, waitlist approval, the sign-up
+//! rules and the social apps (the credentials of the apps registered at each network). Only for
+//! a user in `ADMIN_EMAILS`, or `OWNER_EMAIL`, signed in with the session cookie (API tokens
 //! do not reach it: `CurrentUser` reads the cookie alone). Nothing here returns post bodies,
-//! tokens or any credential. The waitlist list itself is `waitlist::admin_list`.
+//! tokens or any credential: a social app's secret goes in and is never given back. The waitlist list itself is `waitlist::admin_list`.
 use std::collections::BTreeMap;
 
 use axum::{
@@ -27,6 +28,7 @@ use super::{
 use crate::{
     config::signup_entry,
     models::waitlist_signups,
+    provider_apps::{Input, SaveError, Status},
     rate_limit::{daily_refund, daily_reserve},
     state::AppState,
 };
@@ -43,7 +45,7 @@ const INVITES_PER_DAY: i64 = 100;
 /// Most signups one batch invites.
 const MAX_INVITE_BATCH: usize = 50;
 
-/// A user in `ADMIN_EMAILS` with a session cookie: `401 unauthorized` signed out, `403 forbidden`
+/// A user in `ADMIN_EMAILS` (or `OWNER_EMAIL`) with a session cookie: `401 unauthorized` signed out, `403 forbidden`
 /// for anyone else.
 pub struct Admin(pub CurrentUser);
 
@@ -1140,6 +1142,180 @@ async fn save_signup_settings(
     }
 }
 
+/// An extra value of a social app that is kept sealed and never given back.
+#[derive(Serialize, ToSchema)]
+pub struct AppExtra {
+    /// The key to send in `extra`.
+    pub name: String,
+    pub label: String,
+    /// A value is saved here. One from the server's settings is not shown.
+    pub set: bool,
+}
+
+/// The app registered at one network, as an install uses it to connect accounts.
+#[derive(Serialize, ToSchema)]
+pub struct SocialApp {
+    /// `meta`, `threads`, `linkedin`, `x`, `tiktok`, `pinterest` or `google` (which also serves
+    /// YouTube and sign-in with Google).
+    pub provider: String,
+    pub name: String,
+    /// Accounts of this network can be connected now.
+    pub configured: bool,
+    /// `saved` (set here, replacing the server's settings), `env` (the server's environment) or
+    /// `none`.
+    pub source: String,
+    /// The app's id (shown: it is in every authorize link), when set up.
+    pub client_id: Option<String>,
+    /// A secret is in use, from either source. It is never returned.
+    pub has_secret: bool,
+    /// What the network's app form calls the id and the secret, for the page's fields.
+    pub id_label: String,
+    pub secret_label: String,
+    /// The first of `redirect_uris`: the address to paste into the network's app.
+    pub redirect_uri: String,
+    /// Every address the app must allow (Google's also lists the sign-in one).
+    pub redirect_uris: Vec<String>,
+    /// The network's developer console, where the app is made.
+    pub docs_url: String,
+    /// Optional extra values: Meta's and Threads' webhook verify token.
+    pub extra: Vec<AppExtra>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct NewSocialApp {
+    /// The app's id, 1 to 200 characters without spaces.
+    pub client_id: String,
+    /// The app's secret, up to 500 characters without spaces. Left out or blank, the saved secret
+    /// stays (`422 client_secret_required` when none is saved here).
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    /// Only for the networks that list an `extra` field: up to 200 characters without spaces.
+    /// Left out, the saved value stays; an empty string clears it.
+    #[serde(default)]
+    pub extra: Option<String>,
+}
+
+fn social_app(app: &AppState, s: Status) -> SocialApp {
+    let uris: Vec<String> = s
+        .network
+        .callbacks
+        .iter()
+        .map(|c| format!("{}{c}", app.brain_url))
+        .collect();
+    SocialApp {
+        provider: s.network.key.into(),
+        name: s.network.name.into(),
+        configured: s.source != crate::provider_apps::Source::None,
+        source: s.source.as_str().into(),
+        has_secret: s.source != crate::provider_apps::Source::None,
+        client_id: s.client_id,
+        id_label: s.network.id_label.into(),
+        secret_label: s.network.secret_label.into(),
+        redirect_uri: uris.first().cloned().unwrap_or_default(),
+        redirect_uris: uris,
+        docs_url: s.network.docs_url.into(),
+        extra: s
+            .network
+            .extra
+            .iter()
+            .map(|&(name, label)| AppExtra {
+                name: name.into(),
+                label: label.into(),
+                set: s.extra_set,
+            })
+            .collect(),
+    }
+}
+
+fn social_app_error(e: SaveError, what: &str) -> Response {
+    match e {
+        SaveError::Unknown => reply(StatusCode::NOT_FOUND, "not_found"),
+        SaveError::Invalid(code) => reply(StatusCode::UNPROCESSABLE_ENTITY, code),
+        SaveError::Db(e) => internal(e, what),
+    }
+}
+
+/// The apps registered at each network that needs one, and where each comes from: saved here
+/// or the server's environment. Secrets are never returned.
+#[utoipa::path(get, path = "/admin/settings/apps", tag = "admin", security(("session" = [])),
+    responses((status = 200, body = [SocialApp]), (status = 401, body = Error),
+        (status = 403, body = Error), (status = 500, body = Error)))]
+async fn social_apps(State(app): State<AppState>, _: Admin) -> Response {
+    match app.provider_apps.statuses(&app.db).await {
+        Ok(list) => Json(
+            list.into_iter()
+                .map(|s| social_app(&app, s))
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(e) => internal(e, "social apps"),
+    }
+}
+
+/// Saves the app of one network. It replaces the server's settings for that network and applies
+/// at once, with no restart (other replicas follow within a minute; Google sign-in included).
+/// The secret is sealed with `ENCRYPTION_KEY` and never returned. Needs a sign-in from the last
+/// 10 minutes (else `403 reauth_required`). `422`: `invalid_client_id`, `invalid_client_secret`,
+/// `invalid_extra`, `client_secret_required`; `404` for a network that has no app to set.
+#[utoipa::path(put, path = "/admin/settings/apps/{provider}", tag = "admin",
+    security(("session" = [])), params(("provider" = String, Path,)), request_body = NewSocialApp,
+    responses((status = 200, body = SocialApp), (status = 400, body = Error),
+        (status = 401, body = Error), (status = 403, body = Error), (status = 404, body = Error),
+        (status = 413, body = Error), (status = 415, body = Error), (status = 422, body = Error),
+        (status = 500, body = Error)))]
+async fn save_social_app(
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
+    Path(provider): Path<String>,
+    Body(body): Body<NewSocialApp>,
+) -> Response {
+    if !current.recent() {
+        return reply(StatusCode::FORBIDDEN, "reauth_required");
+    }
+    let input = Input {
+        client_id: body.client_id,
+        client_secret: body.client_secret,
+        extra: body.extra,
+    };
+    match app
+        .provider_apps
+        .save(&app.db, &provider, current.0.id, input)
+        .await
+    {
+        Ok(status) => {
+            tracing::info!(admin = %current.0.email, provider, "social app saved");
+            Json(social_app(&app, status)).into_response()
+        }
+        Err(e) => social_app_error(e, "social app save"),
+    }
+}
+
+/// Removes the app saved for one network: the server's settings apply again (`source` `env`), or
+/// the network is off (`none`). `200` with the app as it stands, also when nothing was saved.
+/// Needs a sign-in from the last 10 minutes.
+#[utoipa::path(delete, path = "/admin/settings/apps/{provider}", tag = "admin",
+    security(("session" = [])), params(("provider" = String, Path,)),
+    responses((status = 200, body = SocialApp), (status = 401, body = Error),
+        (status = 403, body = Error), (status = 404, body = Error), (status = 500, body = Error)))]
+async fn remove_social_app(
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
+    Path(provider): Path<String>,
+) -> Response {
+    if !current.recent() {
+        return reply(StatusCode::FORBIDDEN, "reauth_required");
+    }
+    match app.provider_apps.remove(&app.db, &provider).await {
+        Ok(status) => {
+            tracing::info!(admin = %current.0.email, provider, "social app removed");
+            Json(social_app(&app, status)).into_response()
+        }
+        Err(e) => social_app_error(e, "social app remove"),
+    }
+}
+
 #[derive(Deserialize, ToSchema)]
 pub struct NewStorageBudget {
     /// Bytes: 0 is unlimited for this team, and the most is 1 TiB (1099511627776). `null`
@@ -1238,4 +1414,6 @@ pub fn api() -> OpenApiRouter<AppState> {
         .routes(routes!(hide_wall))
         .routes(routes!(disable_short_link))
         .routes(routes!(signup_settings, save_signup_settings))
+        .routes(routes!(social_apps))
+        .routes(routes!(save_social_app, remove_social_app))
 }

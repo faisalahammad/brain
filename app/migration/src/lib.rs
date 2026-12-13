@@ -159,6 +159,7 @@ mod m20270173_000001_account_post_default;
 mod m20270174_000001_queue_slot_kinds;
 mod m20270175_000001_automation_30_accounts;
 mod m20270176_000001_comment_digest;
+mod m20270177_000001_provider_apps;
 mod url_numbers;
 
 pub struct Migrator;
@@ -326,6 +327,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270174_000001_queue_slot_kinds::Migration),
             Box::new(m20270175_000001_automation_30_accounts::Migration),
             Box::new(m20270176_000001_comment_digest::Migration),
+            Box::new(m20270177_000001_provider_apps::Migration),
             // inject-above (do not remove this comment)
         ]
     }

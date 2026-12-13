@@ -303,9 +303,9 @@ pub async fn list_connections(app: &AppState, a: &Actor) -> Response {
     responses((status = 200, body = [Provider]), (status = 401, body = Error)))]
 async fn providers(State(app): State<AppState>, _: CurrentUser) -> Json<Vec<Provider>> {
     Json(
-        app.providers
-            .iter()
-            .map(|&(p, configured)| Provider {
+        app.providers()
+            .into_iter()
+            .map(|(p, configured)| Provider {
                 provider: p.into(),
                 configured,
             })

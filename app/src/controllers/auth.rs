@@ -747,7 +747,7 @@ pub(crate) fn user_json(app: &AppState, user: &users::Model) -> Json<serde_json:
     Json(body)
 }
 
-/// The user, plus `current_team` `{id, name, code, role}` and `is_admin` (in `ADMIN_EMAILS`).
+/// The user, plus `current_team` `{id, name, code, role}` and `is_admin` (in `ADMIN_EMAILS`, or `OWNER_EMAIL`).
 /// `current_team` is the team the request names (see `InTeam`). Named in the `X-Team` header,
 /// it also becomes the user's current team, so the web app's old addresses lead to the team
 /// opened last. `?team=` does not switch: another site can send a browser to a link, but only

@@ -14,6 +14,7 @@ use utoipa::ToSchema;
 
 use super::bluesky::PostError;
 use crate::media::Blob;
+use crate::provider_apps::Creds;
 
 const AUTH_URL: &str = "https://www.pinterest.com/oauth/";
 const API_URL: &str = "https://api.pinterest.com/v5";
@@ -85,7 +86,7 @@ pub struct Pin<'a> {
 pub struct Pinterest {
     /// `(app id, app secret)`; connecting and refreshing need them, calls with a live access
     /// token do not.
-    app: Option<(String, String)>,
+    app: Creds,
     /// Tests point these at a mock.
     pub auth_url: String,
     pub api_url: String,
@@ -186,7 +187,7 @@ impl Pinterest {
             .build()
             .map_err(|e| format!("http client: {e}"))?;
         Ok(Self {
-            app,
+            app: Creds::new(app),
             auth_url: AUTH_URL.into(),
             api_url: API_URL.into(),
             poll_every: Duration::from_secs(3),
@@ -195,14 +196,19 @@ impl Pinterest {
         })
     }
 
+    /// The credentials' cell, shared with `ProviderApps`, which swaps it when an admin saves them.
+    pub fn app_cell(&self) -> Creds {
+        self.app.clone()
+    }
+
     /// Whether the app id and secret are set, so accounts can be connected.
     pub fn configured(&self) -> bool {
-        self.app.is_some()
+        self.app.get().is_some()
     }
 
     /// Where `GET /connections/pinterest/redirect` sends the browser; `None` when not configured.
     pub fn authorize_url(&self, redirect_uri: &str, state: &str) -> Option<String> {
-        let (id, _) = self.app.as_ref()?;
+        let (id, _) = self.app.get()?;
         let params = [
             ("client_id", id.as_str()),
             ("redirect_uri", redirect_uri),
@@ -249,7 +255,7 @@ impl Pinterest {
     }
 
     async fn token(&self, form: &[(&str, &str)], step: &str) -> Result<Token, PostError> {
-        let Some((id, secret)) = &self.app else {
+        let Some((id, secret)) = self.app.get() else {
             return Err(failed("Pinterest is not set up."));
         };
         let req = self
