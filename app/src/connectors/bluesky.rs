@@ -1920,7 +1920,7 @@ impl reqwest::dns::Resolve for PublicOnly {
 pub(crate) fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
+            let [a, b, c, ..] = v4.octets();
             !(v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
@@ -1930,7 +1930,9 @@ pub(crate) fn public(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 || a == 0
                 || a >= 240
-                || (a == 100 && (64..128).contains(&b)))
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24, protocol assignments
+                || (a == 198 && (b == 18 || b == 19))) // 198.18.0.0/15, benchmarking
         }
         IpAddr::V6(v6) => match embedded_v4(v6) {
             Some(v4) => public(IpAddr::V4(v4)),
@@ -2342,7 +2344,13 @@ mod tests {
 
     #[test]
     fn only_public_addresses_resolve() {
-        for ok in ["8.8.8.8", "2606:4700::1111"] {
+        for ok in [
+            "8.8.8.8",
+            "192.0.1.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "2606:4700::1111",
+        ] {
             assert!(public(ok.parse().unwrap()), "{ok}");
         }
         for bad in [
@@ -2352,6 +2360,9 @@ mod tests {
             "192.168.1.1",
             "169.254.169.254",
             "100.64.0.1",
+            "192.0.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
             "0.0.0.0",
             "255.255.255.255",
             "::1",
