@@ -1458,21 +1458,6 @@ async fn accept(
     if inv.email != user.email.to_lowercase() {
         return reply(StatusCode::FORBIDDEN, "email_mismatch");
     }
-    // The invitation holds its own seat, so only members count here. Someone already in the team
-    // takes none.
-    match membership(&app.db, inv.team_id, user.id).await {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            match crate::billing::members_full(app.billing_enabled, &app.db, inv.team_id, None)
-                .await
-            {
-                Ok(false) => {}
-                Ok(true) => return super::billing::plan_limit(crate::billing::Limit::Members),
-                Err(e) => return internal(e, "plan read"),
-            }
-        }
-        Err(e) => return internal(e, "membership read"),
-    }
     let joined = async {
         let txn = app.db.begin().await?;
         // The same team lock `change_member` takes, before the invitation: a demotion either
@@ -1487,8 +1472,17 @@ async fn accept(
         }
         // Read the invitation again under the lock, so its inviter is checked as the team is now.
         let Some(inv) = live_invitation(&txn, &secret).await? else {
+            txn.commit().await?;
             return Ok(None);
         };
+        // The seat check shares the lock, so two accepts cannot both take the last one. The
+        // invitation holds its own seat, so only members count; an existing member takes none.
+        if membership(&txn, inv.team_id, user.id).await?.is_none()
+            && crate::billing::members_full(app.billing_enabled, &txn, inv.team_id, None).await?
+        {
+            txn.commit().await?;
+            return Ok(Some(None));
+        }
         // Whoever deletes the row owns the invitation, so it is used once.
         let taken = team_invitations::Entity::delete_many()
             .filter(team_invitations::Column::Id.eq(inv.id))
@@ -1496,6 +1490,7 @@ async fn accept(
             .exec(&txn)
             .await?;
         if taken.rows_affected != 1 {
+            txn.commit().await?;
             return Ok(None);
         }
         let row = team_user::ActiveModel {
@@ -1512,10 +1507,15 @@ async fn accept(
         let member = membership(&txn, inv.team_id, user.id).await?;
         let team = teams::Entity::find_by_id(inv.team_id).one(&txn).await?;
         txn.commit().await?;
-        Ok::<_, DbErr>(team.zip(member).map(|(t, m)| team_json(&t, role_of(&m))))
+        Ok::<_, DbErr>(
+            team.zip(member)
+                .map(|(t, m)| team_json(&t, role_of(&m)))
+                .map(Some),
+        )
     };
     match joined.await {
-        Ok(Some(team)) => Json(team).into_response(),
+        Ok(Some(Some(team))) => Json(team).into_response(),
+        Ok(Some(None)) => super::billing::plan_limit(crate::billing::Limit::Members),
         Ok(None) => not_found(),
         Err(e) => internal(e, "invitation accept"),
     }
