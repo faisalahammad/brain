@@ -70,19 +70,10 @@ async fn the_moved_routes_are_answered_by_laravel() {
             "{path} was answered by the old router"
         );
     }
-    // Not moved yet: still the old router (GET /v1/posts moved, POST has not).
-    assert!(
-        s.post("/v1/posts")
-            .await
-            .headers()
-            .get("x-request-id")
-            .is_none()
-    );
-    // A route moves per method: PATCH /auth/me is still the old router's.
-    let patch = s.patch("/auth/me").await;
-    // The old route asks for the web app's origin before it asks who is signed in.
-    assert_eq!(patch.status_code(), 403);
-    assert!(patch.headers().get("x-request-id").is_none());
+    // A route moves per method: PUT /auth/me is not a route, and the old router says so.
+    let put = s.put("/auth/me").await;
+    assert_eq!(put.status_code(), 405);
+    assert!(put.headers().get("x-request-id").is_none());
 }
 
 /// brain answers whatever name it is reached by: Railway's health check (`healthcheck.railway.app`),
@@ -207,6 +198,243 @@ const TABLE_ROUTES: &[(&str, &str)] = &[
     ("GET", "/v1/testimonials"),
     ("GET", "/v1/connections/x/tiktok"),
     ("GET", "/v1/admin/waitlist"),
+    ("POST", "/v1/account/export"),
+    ("DELETE", "/v1/account"),
+    ("POST", "/v1/api-tokens"),
+    ("DELETE", "/v1/api-tokens/x"),
+    ("POST", "/v1/team/chat-channels"),
+    ("PATCH", "/v1/team/chat-channels/x"),
+    ("DELETE", "/v1/team/chat-channels/x"),
+    ("POST", "/v1/team/chat-channels/x/test"),
+    ("POST", "/v1/contact"),
+    ("POST", "/v1/team/billing/checkout"),
+    ("POST", "/v1/team/billing/credits"),
+    ("POST", "/v1/team/billing/portal"),
+    ("PATCH", "/v1/team/slug"),
+    ("POST", "/v1/teams"),
+    ("PUT", "/v1/current-team"),
+    ("POST", "/v1/team/utm-preview"),
+    ("PATCH", "/v1/team"),
+    ("DELETE", "/v1/team"),
+    ("PATCH", "/v1/team/members/x"),
+    ("DELETE", "/v1/team/members/x"),
+    ("POST", "/v1/team/invitations"),
+    ("DELETE", "/v1/team/invitations/x"),
+    ("POST", "/v1/invitations/x"),
+    ("POST", "/v1/waitlist"),
+    ("POST", "/v1/waitlist/verify"),
+    ("POST", "/v1/waitlist/name"),
+    ("PUT", "/v1/team/webhook"),
+    ("DELETE", "/v1/team/webhook"),
+    ("POST", "/v1/team/webhook/test"),
+    ("POST", "/v1/ai/compose"),
+    ("PUT", "/v1/team/ai-key"),
+    ("DELETE", "/v1/team/ai-key"),
+    ("POST", "/v1/team/ai-key/test"),
+    ("PUT", "/v1/team/ai"),
+    ("POST", "/v1/inbox-items/x/suggestions"),
+    ("POST", "/v1/team/ai/voice"),
+    ("PUT", "/v1/bio"),
+    ("DELETE", "/v1/bio"),
+    ("POST", "/v1/connections/bluesky"),
+    ("PUT", "/v1/connections/x/sets"),
+    ("PUT", "/v1/connections/x/default"),
+    ("PUT", "/v1/connections/x/plan"),
+    ("DELETE", "/v1/connections/x"),
+    ("POST", "/v1/feeds"),
+    ("PUT", "/v1/feeds/x"),
+    ("DELETE", "/v1/feeds/x"),
+    ("POST", "/v1/feeds/x/check"),
+    ("POST", "/v1/labels"),
+    ("PUT", "/v1/labels/x"),
+    ("DELETE", "/v1/labels/x"),
+    ("PUT", "/v1/posts/x/labels"),
+    ("POST", "/v1/media-library"),
+    ("PATCH", "/v1/media-library/x"),
+    ("DELETE", "/v1/media-library/x"),
+    ("POST", "/v1/snippets"),
+    ("PUT", "/v1/snippets/x"),
+    ("DELETE", "/v1/snippets/x"),
+    ("POST", "/v1/lists"),
+    ("PATCH", "/v1/lists/x"),
+    ("POST", "/v1/lists/x/playlists/x/retry"),
+    ("DELETE", "/v1/lists/x"),
+    ("POST", "/v1/lists/x/posts"),
+    ("DELETE", "/v1/lists/x/posts/x"),
+    ("PUT", "/v1/lists/x/order"),
+    ("POST", "/v1/connections/meta/pick"),
+    ("DELETE", "/v1/connections/meta/pick"),
+    ("PUT", "/v1/posts/x/page"),
+    ("POST", "/v1/public/pages/x/report"),
+    ("PUT", "/v1/connections/x/pinterest"),
+    ("PUT", "/v1/social-sets/x/queue"),
+    ("PATCH", "/v1/team/ai/learning/lines/x"),
+    ("DELETE", "/v1/team/ai/learning/lines/x"),
+    ("POST", "/v1/team/ai/learning/lines/x/rule"),
+    ("PUT", "/v1/team/ai/learning/schedule"),
+    ("POST", "/v1/team/ai/learning/run"),
+    ("PUT", "/v1/team/ai/reply-setup"),
+    ("PUT", "/v1/social-sets/x/reply-setup"),
+    ("DELETE", "/v1/social-sets/x/reply-setup"),
+    ("POST", "/v1/review-links"),
+    ("DELETE", "/v1/review-links/x"),
+    ("POST", "/v1/public/review/x/posts/x/decision"),
+    ("POST", "/v1/social-sets"),
+    ("PATCH", "/v1/social-sets/x"),
+    ("DELETE", "/v1/social-sets/x"),
+    ("POST", "/v1/social-sets/x/restore"),
+    ("POST", "/v1/connections/telegram"),
+    ("PUT", "/v1/connections/x/telegram-inbox"),
+    ("POST", "/v1/testimonials"),
+    ("PATCH", "/v1/testimonials/x"),
+    ("DELETE", "/v1/testimonials/x"),
+    ("POST", "/v1/public/testimonials/x/report"),
+    ("POST", "/v1/views"),
+    ("PUT", "/v1/views/x"),
+    ("DELETE", "/v1/views/x"),
+    ("POST", "/v1/automations"),
+    ("PUT", "/v1/automations/x"),
+    ("POST", "/v1/automations/x/enable"),
+    ("POST", "/v1/automations/x/disable"),
+    ("DELETE", "/v1/automations/x"),
+    ("POST", "/v1/automations/x/runs/x/retry"),
+    ("POST", "/v1/automations/test"),
+    ("POST", "/v1/automations/estimate"),
+    ("POST", "/v1/broadcasts"),
+    ("PUT", "/v1/broadcasts/x"),
+    ("DELETE", "/v1/broadcasts/x"),
+    ("POST", "/v1/broadcasts/x/preview"),
+    ("POST", "/v1/broadcasts/x/send"),
+    ("POST", "/v1/broadcasts/x/cancel"),
+    ("POST", "/v1/broadcasts/x/resume"),
+    ("PATCH", "/v1/contacts/x"),
+    ("DELETE", "/v1/contacts/x"),
+    ("POST", "/v1/contacts/import"),
+    ("POST", "/v1/inboxes"),
+    ("PUT", "/v1/inboxes/x"),
+    ("DELETE", "/v1/inboxes/x"),
+    ("PATCH", "/v1/inbox-items/x"),
+    ("PATCH", "/v1/inbox-items/bulk"),
+    ("POST", "/v1/inbox-items/x/reply"),
+    ("POST", "/v1/inbox-items/x/reply-jobs"),
+    ("POST", "/v1/inbox-items/x/check"),
+    ("POST", "/v1/inbox/refresh"),
+    ("POST", "/v1/inbox-items/x/gone"),
+    ("POST", "/v1/inbox-items/x/moderate"),
+    ("POST", "/v1/inbox-items/x/reaction"),
+    ("POST", "/v1/inbox-items/bulk-moderate"),
+    ("POST", "/v1/inbox-items/x/actions"),
+    ("POST", "/v1/newsletters"),
+    ("PUT", "/v1/newsletters/x"),
+    ("DELETE", "/v1/newsletters/x"),
+    ("POST", "/v1/newsletters/x/test"),
+    ("POST", "/v1/newsletters/x/send"),
+    ("POST", "/v1/newsletters/x/cancel"),
+    ("POST", "/v1/newsletters/x/resume"),
+    ("POST", "/v1/posts"),
+    ("POST", "/v1/post-groups"),
+    ("PUT", "/v1/posts/x"),
+    ("POST", "/v1/posts/x/publish"),
+    ("PUT", "/v1/posts/x/repeat"),
+    ("DELETE", "/v1/posts/x/repeat"),
+    ("DELETE", "/v1/posts/x"),
+    ("POST", "/v1/post-groups/x/takedown"),
+    ("POST", "/v1/posts/x/retry"),
+    ("POST", "/v1/post-groups/x/retry"),
+    ("POST", "/v1/posts/x/approve"),
+    ("POST", "/v1/posts/x/reject"),
+    ("POST", "/v1/post-groups/x/approve"),
+    ("POST", "/v1/post-groups/x/reject"),
+    ("POST", "/v1/posts/x/metrics/refresh"),
+    ("POST", "/v1/public/pages/x/subscribe"),
+    ("POST", "/v1/public/newsletter/verify"),
+    ("POST", "/v1/public/newsletter/unsubscribe"),
+    ("DELETE", "/v1/subscribers/x"),
+    ("POST", "/v1/tasks"),
+    ("PATCH", "/v1/tasks/x"),
+    ("DELETE", "/v1/tasks/x"),
+    ("PUT", "/v1/connections/x/x-inbox"),
+    ("POST", "/v1/connections/x/x-inbox/resume"),
+    ("POST", "/v1/inbox-items/x/x-action"),
+    ("PUT", "/v1/connections/x/youtube-inbox"),
+    ("POST", "/v1/connections/x/youtube-inbox/resume"),
+    ("POST", "/v1/admin/waitlist/x/approve"),
+    ("POST", "/v1/admin/waitlist-invites"),
+    ("DELETE", "/v1/admin/waitlist/x"),
+    ("PUT", "/v1/admin/pages/x/takedown"),
+    ("PUT", "/v1/admin/short-links/x"),
+    ("PUT", "/v1/admin/walls/x/takedown"),
+    ("PUT", "/v1/admin/teams/x/plan"),
+    ("DELETE", "/v1/admin/teams/x/plan"),
+    ("POST", "/v1/admin/teams/x/credits"),
+    ("PUT", "/v1/admin/settings/signup"),
+    ("PUT", "/v1/admin/settings/apps/x"),
+    ("DELETE", "/v1/admin/settings/apps/x"),
+    ("POST", "/v1/admin/admins"),
+    ("DELETE", "/v1/admin/admins/x"),
+    ("PUT", "/v1/admin/server-settings"),
+    ("DELETE", "/v1/admin/server-settings/x"),
+    ("POST", "/v1/admin/server-settings/email/test"),
+    ("PUT", "/v1/admin/teams/x/storage-budget"),
+    ("POST", "/v1/uploads"),
+    ("PATCH", "/auth/me"),
+    ("POST", "/auth/terms"),
+    ("POST", "/auth/link"),
+    ("POST", "/auth/link/me"),
+    ("POST", "/auth/magic"),
+    ("GET", "/auth/magic/x"),
+    ("POST", "/auth/logout"),
+    ("GET", "/auth/providers"),
+    ("GET", "/auth/google/start"),
+    ("GET", "/auth/google/callback"),
+    ("GET", "/review-login/x"),
+    ("GET", "/auth/passkeys"),
+    ("DELETE", "/auth/passkeys/x"),
+    ("POST", "/auth/passkeys/register/start"),
+    ("POST", "/auth/passkeys/register/finish"),
+    ("POST", "/auth/passkeys/login/start"),
+    ("POST", "/auth/passkeys/login/finish"),
+    ("GET", "/connections/threads/redirect"),
+    ("GET", "/connect/threads/callback"),
+    ("GET", "/connections/linkedin/redirect"),
+    ("GET", "/connect/linkedin/callback"),
+    ("GET", "/connections/youtube/redirect"),
+    ("GET", "/connect/youtube/callback"),
+    ("GET", "/connections/pinterest/redirect"),
+    ("GET", "/connect/pinterest/callback"),
+    ("GET", "/connections/mastodon/redirect"),
+    ("GET", "/connect/mastodon/callback"),
+    ("GET", "/connections/tiktok/redirect"),
+    ("GET", "/connect/tiktok/callback"),
+    ("GET", "/connections/x/redirect"),
+    ("GET", "/connect/x/callback"),
+    ("GET", "/connections/meta/redirect"),
+    ("GET", "/connect/meta/callback"),
+    ("GET", "/webhooks/meta"),
+    ("POST", "/webhooks/meta"),
+    ("GET", "/webhooks/threads"),
+    ("POST", "/webhooks/threads"),
+    ("POST", "/webhooks/telegram/x"),
+    ("POST", "/webhooks/stripe"),
+    ("GET", "/media/x"),
+    ("GET", "/pictures/x"),
+    ("GET", "/.well-known/oauth-protected-resource"),
+    ("GET", "/.well-known/oauth-protected-resource/mcp"),
+    ("GET", "/.well-known/oauth-authorization-server"),
+    ("POST", "/oauth/register"),
+    ("POST", "/oauth/token"),
+    ("GET", "/oauth/clients/x"),
+    ("POST", "/oauth/authorize"),
+    ("GET", "/mcp"),
+    ("POST", "/mcp"),
+    ("PUT", "/mcp"),
+    ("PATCH", "/mcp"),
+    ("DELETE", "/mcp"),
+    ("GET", "/mcp/x"),
+    ("POST", "/mcp/x"),
+    ("PUT", "/mcp/x"),
+    ("PATCH", "/mcp/x"),
+    ("DELETE", "/mcp/x"),
 ];
 
 #[tokio::test]
@@ -252,27 +480,25 @@ async fn the_table_is_what_this_file_expects() {
     assert_eq!(in_table, expected);
 }
 
-/// A route that has not moved must still be the old router's, even where a moved path with a parameter
-/// would match it (`/posts/{id}` and a static `/posts/events`): the front must not swallow it.
-/// Every operation the OpenAPI document lists is tried.
+/// Every operation the OpenAPI document lists is answered by Laravel: a documented route that
+/// is not in a controller's table (`controllers::table`) is still on the old router.
 #[tokio::test]
-async fn routes_that_have_not_moved_stay_with_the_old_router() {
-    use socialreins_brain_laravel::moved_routes;
+async fn every_documented_route_is_answered_by_laravel() {
     use utoipa::openapi::path::PathItem;
 
     let s = server().await;
-    let moved: std::collections::HashSet<(String, String)> = moved_routes()
-        .into_iter()
-        .map(|(m, p)| (m, p.to_owned()))
-        .collect();
     let doc = controllers::openapi();
-    let mut left = 0;
+    let mut checked = 0;
     for (path, item) in &doc.paths.paths {
         let base = match &item.servers {
             Some(servers) if servers.iter().any(|s| s.url == "/") => "",
             _ => "/v1",
         };
-        let full = format!("{base}{path}");
+        let url = format!("{base}{path}")
+            .split('/')
+            .map(|part| if part.starts_with('{') { "x" } else { part })
+            .collect::<Vec<_>>()
+            .join("/");
         let PathItem {
             get,
             put,
@@ -288,27 +514,21 @@ async fn routes_that_have_not_moved_stay_with_the_old_router() {
             ("DELETE", delete),
             ("PATCH", patch),
         ] {
-            if there.is_none() || moved.contains(&(method.to_owned(), full.clone())) {
+            if there.is_none() {
                 continue;
             }
-            left += 1;
-            let url = full
-                .split('/')
-                .map(|part| if part.starts_with('{') { "x" } else { part })
-                .collect::<Vec<_>>()
-                .join("/");
+            checked += 1;
             let res = s
                 .method(method.parse().expect("method"), &url)
                 .add_header("origin", "http://localhost:3000")
                 .await;
             assert!(
-                res.headers().get("x-request-id").is_none(),
-                "{method} {url} has not moved, but Laravel answered it"
+                res.headers().get("x-request-id").is_some(),
+                "{method} {url} is documented but still on the old router"
             );
         }
     }
-    // Until the last route moves, there are some to check.
-    assert!(left > 0);
+    assert!(checked > 250, "only {checked} documented operations");
 }
 
 /// The rate limit of a public route is per client address, taken from `X-Forwarded-For` behind a proxy

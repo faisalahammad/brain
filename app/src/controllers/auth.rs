@@ -970,3 +970,17 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/me", get(me))
         .route("/auth/logout", post(logout))
 }
+
+/// The routes of this file that Laravel's router answers (`table`).
+pub fn table() -> Vec<super::table::Route> {
+    use super::table::{Route, PLAIN};
+    vec![
+        Route::patch("/auth/me", PLAIN, rename),
+        Route::post("/auth/terms", PLAIN, accept_terms),
+        Route::post("/auth/link", PLAIN, request_link),
+        Route::post("/auth/link/me", PLAIN, request_own_link),
+        Route::post("/auth/magic", PLAIN, redeem),
+        Route::get("/auth/magic/{token}", PLAIN, confirm_page),
+        Route::post("/auth/logout", PLAIN, logout),
+    ]
+}

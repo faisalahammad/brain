@@ -73,3 +73,12 @@ pub fn routes() -> Router<AppState> {
         .route("/webhooks/threads", get(verify).post(receive))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
+
+/// The routes of this file that Laravel's router answers (`table`).
+pub fn table() -> Vec<super::table::Route> {
+    use super::table::{plain, Route};
+    vec![
+        Route::get("/webhooks/threads", plain(MAX_BODY_BYTES), verify),
+        Route::post("/webhooks/threads", plain(MAX_BODY_BYTES), receive),
+    ]
+}
