@@ -28,6 +28,7 @@ use super::{
 };
 use crate::{
     config::origin,
+    mail::escape,
     models::{magic_links, sessions, users},
     rate_limit::{self, ClientIp},
     state::AppState,
@@ -433,29 +434,104 @@ pub(crate) fn refused(app: &AppState, code: &str) -> Response {
 
 /// `GET /auth/magic/{token}`: a page whose button posts the token back. Opening the link does
 /// not use it up, so mail scanners that prefetch links cannot burn it, and a link alone cannot
-/// sign a browser in without a click.
-async fn confirm_page(State(app): State<AppState>, Path(secret): Path<String>) -> Response {
-    // Only our own 64-hex tokens reach the HTML, so nothing needs escaping.
-    if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+/// sign a browser in without a click. The page names the address the link signs in, and a browser
+/// already signed in as someone else gets no button: a forwarded link must not silently replace
+/// the account in use.
+async fn confirm_page(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Path(secret): Path<String>,
+) -> Response {
+    if !magic_token(&secret) {
         return refused(&app, "invalid_link");
     }
+    let link = match magic_links::Entity::find_by_id(token::hash(&secret))
+        .filter(magic_links::Column::ExpiresAt.gt(Utc::now().fixed_offset()))
+        .one(&app.db)
+        .await
+    {
+        Ok(Some(link)) => link,
+        Ok(None) => return refused(&app, "invalid_link"),
+        Err(e) => return internal(e, "magic link lookup"),
+    };
+    let current = match signed_in(&app, &headers).await {
+        Ok(current) => current,
+        Err(e) => return internal(e, "session lookup"),
+    };
+    let current_email = current.as_ref().map(|c| c.0.email.as_str());
+    let (status, title, body) = match current_email {
+        Some(current) if current != link.email => return mismatch_page(current, &link.email),
+        current => {
+            let label = match current {
+                Some(_) => "Continue",
+                None => "Sign in",
+            };
+            (
+                StatusCode::OK,
+                "Sign in to SocialReins",
+                format!(
+                    "<p>This link signs in <strong>{}</strong>.</p>\
+                     <form method=\"post\" action=\"/auth/magic\">\
+                     <input type=\"hidden\" name=\"token\" value=\"{secret}\">\
+                     <button type=\"submit\">{label} as {}</button></form>\
+                     <p class=\"note\">If this is not your email, close this page.</p>",
+                    escape(&link.email),
+                    escape(&link.email)
+                ),
+            )
+        }
+    };
+    sign_in_page(status, title, body)
+}
+
+/// The account-conflict page, also used when a form opened before the browser signed in is posted.
+fn mismatch_page(current: &str, target: &str) -> Response {
+    let body = format!(
+        "<p>This browser is signed in as <strong>{}</strong>.</p>\
+         <p>The link is for <strong>{}</strong>. It was not used. Sign out before opening it again,\
+         or open it in a private window.</p>",
+        escape(current),
+        escape(target)
+    );
+    sign_in_page(StatusCode::CONFLICT, "Use another account?", body)
+}
+
+/// One HTML response for the confirmation and conflict pages.
+fn sign_in_page(status: StatusCode, title: &str, body: String) -> Response {
     let page = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width\"><title>Sign in</title>\
-         <link rel=\"icon\" href=\"/icon.svg\" type=\"image/svg+xml\"></head>\
-         <body><form method=\"post\" action=\"/auth/magic\">\
-         <input type=\"hidden\" name=\"token\" value=\"{secret}\">\
-         <button type=\"submit\">Sign in to SocialReins</button></form></body></html>"
+         <meta name=\"viewport\" content=\"width=device-width\"><title>{title}</title>\
+         <link rel=\"icon\" href=\"/icon.svg\" type=\"image/svg+xml\">\
+         <style>body{{margin:0;background:#faf8f6;color:#121212;font:16px/1.5 \
+         -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}}\
+         main{{max-width:420px;margin:12vh auto;padding:28px;background:#fff;border:1px solid \
+         #e7e1dc;border-radius:12px}}h1{{margin:0 0 16px;font-size:24px}}p{{margin:0 0 16px}}\
+         strong{{overflow-wrap:anywhere}}button{{width:100%;padding:12px 16px;border:0;\
+         border-radius:8px;background:#121212;color:#fff;font:inherit;font-weight:700;\
+         cursor:pointer}}.note{{margin:16px 0 0;color:#57534e;font-size:14px}}</style></head>\
+         <body><main><h1>{title}</h1>{body}</main></body></html>"
     );
     (
+        status,
         [
             (header::CACHE_CONTROL, "no-store"),
             // Not no-referrer: that makes the browser send `Origin: null` on the form post.
             (header::REFERRER_POLICY, "same-origin"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; \
+                 form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            ),
         ],
         Html(page),
     )
         .into_response()
+}
+
+/// Only our own 64-hex tokens reach the page.
+fn magic_token(secret: &str) -> bool {
+    secret.len() == 64 && secret.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[derive(Deserialize)]
@@ -465,7 +541,8 @@ struct Redeem {
 
 /// `POST /auth/magic` with form field `token`: uses the link once and starts the session.
 /// Only the button on brain's own page may post here, so another site cannot sign a browser
-/// in to an account of its choosing (login CSRF).
+/// in to an account of its choosing (login CSRF), and a browser already signed in as a different
+/// account is refused instead of switched.
 async fn redeem(
     State(app): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -487,6 +564,15 @@ async fn redeem(
         Ok(None) => return refused(&app, "invalid_link"),
         Err(e) => return internal(e, "magic link lookup"),
     };
+    // A link for another account must not replace the current session. Check again here, so a
+    // hand-built post cannot bypass the warning page, and leave the link usable in its own browser.
+    match signed_in(&app, &headers).await {
+        Ok(Some(current)) if current.0.email != link.email => {
+            return mismatch_page(&current.0.email, &link.email);
+        }
+        Ok(_) => {}
+        Err(e) => return internal(e, "session lookup"),
+    }
     // Whoever deletes the row owns the link, so two concurrent opens cannot both sign in.
     match magic_links::Entity::delete_by_id(hash).exec(&app.db).await {
         Ok(r) if r.rows_affected == 1 => {}

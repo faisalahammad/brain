@@ -63,8 +63,8 @@ Numbers: next to their `id`, posts, lists, automations, broadcasts, newsletters,
 | POST | `/v1/contact` | `{"name","email","message"}` mails `CONTACT_TO`, `202 {}` |
 | POST | `/auth/link` | `{"email":"...","name":"..."}` emails a sign-in link, `202 {"status":"sent"}`. `name` is optional, 1 to 80 characters (else `422 invalid_name`), and only names an account this link creates. With `"login_only":true`, an email without an account is sent a pointer to sign up instead of a link |
 | POST | `/auth/link/me` | Session cookie. Emails a sign-in link to the signed-in user's own address, `202 {"status":"sent"}`. No body and no captcha; opening the link starts a fresh session, for actions that answer `403 reauth_required` |
-| GET | `/auth/magic/{token}` | The emailed link: a page with a sign-in button, does not use the link |
-| POST | `/auth/magic` | Form field `token`: uses the link, sets the session cookie, redirects to `WEB_URL/t/_/home` (the app, not the marketing page) |
+| GET | `/auth/magic/{token}` | The emailed link: a page that names the account and has a sign-in button, does not use the link. A browser already signed in as another account gets a `409` conflict page instead of the button |
+| POST | `/auth/magic` | Form field `token`: uses the link, sets the session cookie and redirects to `WEB_URL/t/_/home` (the app, not the marketing page). A different signed-in account gets the same `409` page and the link stays unused |
 | GET | `/auth/me` | The signed-in user with `current_team` (the team as `GET /v1/team` gives it) and `is_admin` (in `ADMIN_EMAILS`), or `401 {"error":"unauthorized"}`. When the request names a team (see "Team codes"), that team is returned, and with the `X-Team` header it becomes the current team |
 | PATCH | `/auth/me` | `{"name":"..."}`: trimmed, 1 to 80 characters, no control characters, else `422 {"error":"invalid_name"}`. Replies like `GET /auth/me`. Origin must be in `CORS_ORIGINS` |
 | POST | `/auth/logout` | Deletes the session, `204`. Origin must be in `CORS_ORIGINS` |
@@ -267,9 +267,10 @@ rate limit and before anything is stored or sent: a missing or rejected token ge
 
 Sign-in is by magic link, Google or passkey; there are no passwords. `POST /auth/link` answers the same `202`, at the same speed,
 whether or not the email has an account (or is refused by `REGISTRATION_DISABLED` or `SIGNUP_DOMAINS`, see sign-up rules below): the lookup
-and the mail run after the reply. Opening the link shows a button that posts it back, so mail
-scanners that prefetch links cannot use it up, and `POST /auth/magic` only accepts a post
-whose `Origin` (or `Referer`) is `BRAIN_URL`. One email holds at most 3 unexpired links. The link works once, for 15 minutes; using it
+and the mail run after the reply. Opening the link shows the account it signs in and a button
+that posts it back, so mail scanners that prefetch links cannot use it up, and `POST /auth/magic`
+only accepts a post whose `Origin` (or `Referer`) is `BRAIN_URL`. A browser already signed in as
+another account sees a conflict page, and the link is left for the account's own browser. One email holds at most 3 unexpired links. The link works once, for 15 minutes; using it
 creates the account if needed, then a 30-day session in the HttpOnly,
 SameSite=Lax `sr_session` cookie (`Secure` unless `BRAIN_URL` is `http://`). A dead link
 redirects to `WEB_URL/login?error=invalid_link` (or `registration_disabled`). Only SHA-256
