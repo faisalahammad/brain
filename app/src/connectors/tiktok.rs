@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use utoipa::ToSchema;
 
 use super::bluesky::PostError;
+use crate::provider_apps::Creds;
 
 const AUTH_URL: &str = "https://www.tiktok.com/v2/auth/authorize/";
 const API_URL: &str = "https://open.tiktokapis.com";
@@ -148,7 +149,7 @@ const CANNOT_POST: &str = "This TikTok account cannot post right now.";
 pub struct TikTok {
     /// `(client key, client secret)`; connecting and refreshing need them, calls with a live
     /// access token do not.
-    app: Option<(String, String)>,
+    app: Creds,
     /// Tests point these at a mock.
     pub auth_url: String,
     pub api_url: String,
@@ -302,7 +303,7 @@ impl TikTok {
             .build()
             .map_err(|e| format!("http client: {e}"))?;
         Ok(Self {
-            app,
+            app: Creds::new(app),
             auth_url: AUTH_URL.into(),
             api_url: API_URL.into(),
             poll_every: Duration::from_secs(3),
@@ -310,9 +311,14 @@ impl TikTok {
         })
     }
 
+    /// The credentials' cell, shared with `ProviderApps`, which swaps it when an admin saves them.
+    pub fn app_cell(&self) -> Creds {
+        self.app.clone()
+    }
+
     /// Whether the client key and secret are set, so accounts can be connected.
     pub fn configured(&self) -> bool {
-        self.app.is_some()
+        self.app.get().is_some()
     }
 
     /// Where `GET /connections/tiktok/redirect` sends the browser; `None` when not configured.
@@ -321,7 +327,7 @@ impl TikTok {
     /// allowed this app before. TikTok's Content Sharing Guidelines ask that people see what they
     /// grant, and a silent bounce back denies them that.
     pub fn authorize_url(&self, redirect_uri: &str, state: &str) -> Option<String> {
-        let (key, _) = self.app.as_ref()?;
+        let (key, _) = self.app.get()?;
         let params = [
             ("client_key", key.as_str()),
             ("scope", SCOPES),
@@ -374,7 +380,7 @@ impl TikTok {
     }
 
     async fn token(&self, form: &[(&str, &str)], step: &str) -> Result<Token, PostError> {
-        let Some((key, secret)) = &self.app else {
+        let Some((key, secret)) = self.app.get() else {
             return Err(failed("TikTok is not set up."));
         };
         let mut form = form.to_vec();

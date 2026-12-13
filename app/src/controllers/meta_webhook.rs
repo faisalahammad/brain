@@ -27,15 +27,15 @@ fn reply(status: StatusCode, code: &str) -> Response {
 }
 
 /// `GET /webhooks/meta`: the handshake. `hub.mode=subscribe` and a `hub.verify_token` equal to
-/// `META_WEBHOOK_VERIFY_TOKEN` get `hub.challenge` back as plain text; `403` otherwise, `404`
-/// while the variable is unset.
+/// `META_WEBHOOK_VERIFY_TOKEN` (or the one saved in the admin console) get `hub.challenge` back as plain text; `403` otherwise, `404`
+/// while neither is set.
 async fn verify(State(app): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let Some(token) = app.meta.webhook_token.as_deref() else {
+    let Some(token) = app.meta.verify_token() else {
         return reply(StatusCode::NOT_FOUND, "not_found");
     };
     let sent = q.get("hub.verify_token").map_or("", String::as_str);
     let ok = q.get("hub.mode").map(String::as_str) == Some("subscribe")
-        && socialreins_core::token::same(token, sent);
+        && socialreins_core::token::same(&token, sent);
     match (ok, q.get("hub.challenge")) {
         (true, Some(challenge)) => (
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],

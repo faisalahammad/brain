@@ -75,6 +75,21 @@ impl Google {
         })
     }
 
+    /// The same client (and endpoints) with another app's credentials, for a save in the admin
+    /// console.
+    pub fn with_app(&self, client_id: &str, client_secret: &str) -> Self {
+        Self {
+            client_id: client_id.into(),
+            client_secret: client_secret.into(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether `other` has the same id and secret.
+    pub fn same_app(&self, other: &Self) -> bool {
+        self.client_id == other.client_id && self.client_secret == other.client_secret
+    }
+
     /// Where `GET /auth/google/start` sends the browser.
     pub fn authorize_url(
         &self,

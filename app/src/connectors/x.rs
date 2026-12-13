@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::bluesky::PostError;
+use crate::provider_apps::Creds;
 
 pub mod inbox;
 
@@ -53,7 +54,7 @@ const USAGE_CAPPED: &str = "X's usage cap for this app is reached. Raise the cap
 pub struct X {
     /// `(client id, client secret)`; connecting and renewing need them, calls with a live access
     /// token do not.
-    app: Option<(String, String)>,
+    app: Creds,
     /// Tests point these at a mock, and shorten `poll_every`.
     pub auth_url: String,
     pub api_url: String,
@@ -251,7 +252,7 @@ impl X {
             .build()
             .map_err(|e| format!("http client: {e}"))?;
         Ok(Self {
-            app,
+            app: Creds::new(app),
             auth_url: AUTH_URL.into(),
             api_url: API_URL.into(),
             poll_every: Duration::from_secs(1),
@@ -259,9 +260,14 @@ impl X {
         })
     }
 
+    /// The credentials' cell, shared with `ProviderApps`, which swaps it when an admin saves them.
+    pub fn app_cell(&self) -> Creds {
+        self.app.clone()
+    }
+
     /// Whether the client id and secret are set, so accounts can be connected.
     pub fn configured(&self) -> bool {
-        self.app.is_some()
+        self.app.get().is_some()
     }
 
     /// Where `GET /connections/x/redirect` sends the browser; `None` when not configured.
@@ -273,7 +279,7 @@ impl X {
         challenge: &str,
         inbox: bool,
     ) -> Option<String> {
-        let (id, _) = self.app.as_ref()?;
+        let (id, _) = self.app.get()?;
         let params = [
             ("response_type", "code"),
             ("client_id", id.as_str()),
@@ -335,7 +341,7 @@ impl X {
     }
 
     async fn token(&self, form: &[(&str, &str)], step: &str) -> Result<Token, PostError> {
-        let Some((id, secret)) = &self.app else {
+        let Some((id, secret)) = self.app.get() else {
             return Err(failed("X is not set up."));
         };
         let req = self

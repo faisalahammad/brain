@@ -14,6 +14,7 @@ use super::{
     bluesky::{InboxError, PostError},
     threads::{dead_or_denied, id_of, reason, Item},
 };
+use crate::provider_apps::{Creds, Word};
 
 const AUTH_URL: &str = "https://www.facebook.com";
 const GRAPH_URL: &str = "https://graph.facebook.com";
@@ -84,7 +85,7 @@ tokio::task_local! {
 #[derive(Clone)]
 pub struct Meta {
     /// `(app id, app secret)`; connecting needs them, publishing with a stored token does not.
-    app: Option<(String, String)>,
+    app: Creds,
     /// `META_GRAPH_VERSION`, e.g. `v26.0`.
     version: String,
     /// Tests point these at a mock, and shorten `poll_every`.
@@ -95,6 +96,8 @@ pub struct Meta {
     /// `META_WEBHOOK_VERIFY_TOKEN`: the subscribe handshake of `GET /webhooks/meta`; the
     /// webhook is off without it.
     pub webhook_token: Option<String>,
+    /// A verify token saved in the admin console: it replaces `webhook_token` while set.
+    webhook_saved: Word,
     /// `META_HUMAN_AGENT`: the app holds Meta's Human Agent feature.
     pub human_agent: bool,
     client: reqwest::Client,
@@ -347,13 +350,14 @@ impl Meta {
             .build()
             .map_err(|e| format!("http client: {e}"))?;
         Ok(Self {
-            app,
+            app: Creds::new(app),
             version: version.into(),
             auth_url: AUTH_URL.into(),
             graph_url: GRAPH_URL.into(),
             rupload_url: RUPLOAD_URL.into(),
             poll_every: Duration::from_secs(5),
             webhook_token: None,
+            webhook_saved: Word::new(None),
             human_agent: false,
             client,
         })
@@ -362,19 +366,36 @@ impl Meta {
     /// Whether `header` (`X-Hub-Signature-256`) signs `body` with the app secret. Never true
     /// without one.
     pub fn signed(&self, body: &[u8], header: &str) -> bool {
-        self.app.as_ref().is_some_and(|(_, secret)| {
-            socialreins_core::webhook::verify_sha256(secret, body, header)
+        self.app.get().is_some_and(|(_, secret)| {
+            socialreins_core::webhook::verify_sha256(&secret, body, header)
         })
+    }
+
+    /// The saved verify token's cell, shared with `ProviderApps`.
+    pub fn webhook_cell(&self) -> Word {
+        self.webhook_saved.clone()
+    }
+
+    /// The verify token in force: the one saved in the console, else `webhook_token`.
+    pub fn verify_token(&self) -> Option<String> {
+        self.webhook_saved
+            .get()
+            .or_else(|| self.webhook_token.clone())
+    }
+
+    /// The credentials' cell, shared with `ProviderApps`, which swaps it when an admin saves them.
+    pub fn app_cell(&self) -> Creds {
+        self.app.clone()
     }
 
     /// Whether the app id and secret are set, so accounts can be connected.
     pub fn configured(&self) -> bool {
-        self.app.is_some()
+        self.app.get().is_some()
     }
 
     /// Where `GET /connections/meta/redirect` sends the browser; `None` when not configured.
     pub fn authorize_url(&self, redirect_uri: &str, state: &str) -> Option<String> {
-        let (id, _) = self.app.as_ref()?;
+        let (id, _) = self.app.get()?;
         let params = [
             ("client_id", id.as_str()),
             ("redirect_uri", redirect_uri),
@@ -489,7 +510,7 @@ impl Meta {
     /// Swaps an authorization code for a short-lived user token, then that for a long-lived one.
     /// The secret goes in form bodies only.
     pub async fn exchange(&self, code: &str, redirect_uri: &str) -> Result<String, PostError> {
-        let Some((id, secret)) = &self.app else {
+        let Some((id, secret)) = self.app.get() else {
             return Err(failed("Meta is not set up."));
         };
         let form = [

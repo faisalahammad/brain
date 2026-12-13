@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::bluesky::{InboxError, PostError};
+use crate::provider_apps::{Creds, Word};
 
 const AUTH_URL: &str = "https://threads.com/oauth/authorize";
 const GRAPH_URL: &str = "https://graph.threads.com";
@@ -37,7 +38,7 @@ pub const MEDIA_TYPES: [&str; 4] = ["image/jpeg", "image/png", "video/mp4", "vid
 #[derive(Clone)]
 pub struct Threads {
     /// `(app id, app secret)`; connecting needs them, publishing with a stored token does not.
-    app: Option<(String, String)>,
+    app: Creds,
     /// Tests point these at a mock.
     pub auth_url: String,
     pub graph_url: String,
@@ -48,6 +49,8 @@ pub struct Threads {
     /// `THREADS_WEBHOOK_VERIFY_TOKEN`: turns on `GET /webhooks/threads`, the handshake when the
     /// webhook is registered in the Threads app.
     pub webhook_token: Option<String>,
+    /// A verify token saved in the admin console: it replaces `webhook_token` while set.
+    webhook_saved: Word,
     client: reqwest::Client,
 }
 
@@ -135,12 +138,13 @@ impl Threads {
             .build()
             .map_err(|e| format!("http client: {e}"))?;
         Ok(Self {
-            app,
+            app: Creds::new(app),
             auth_url: AUTH_URL.into(),
             graph_url: GRAPH_URL.into(),
             publish_wait: Duration::from_secs(30),
             poll_every: Duration::from_secs(5),
             webhook_token: None,
+            webhook_saved: Word::new(None),
             client,
         })
     }
@@ -148,19 +152,36 @@ impl Threads {
     /// Whether `header` (`X-Hub-Signature-256`) signs `body` with the app secret. Never true
     /// without one.
     pub fn signed(&self, body: &[u8], header: &str) -> bool {
-        self.app.as_ref().is_some_and(|(_, secret)| {
-            socialreins_core::webhook::verify_sha256(secret, body, header)
+        self.app.get().is_some_and(|(_, secret)| {
+            socialreins_core::webhook::verify_sha256(&secret, body, header)
         })
+    }
+
+    /// The saved verify token's cell, shared with `ProviderApps`.
+    pub fn webhook_cell(&self) -> Word {
+        self.webhook_saved.clone()
+    }
+
+    /// The verify token in force: the one saved in the console, else `webhook_token`.
+    pub fn verify_token(&self) -> Option<String> {
+        self.webhook_saved
+            .get()
+            .or_else(|| self.webhook_token.clone())
+    }
+
+    /// The credentials' cell, shared with `ProviderApps`, which swaps it when an admin saves them.
+    pub fn app_cell(&self) -> Creds {
+        self.app.clone()
     }
 
     /// Whether the app id and secret are set, so accounts can be connected.
     pub fn configured(&self) -> bool {
-        self.app.is_some()
+        self.app.get().is_some()
     }
 
     /// Where `GET /connections/threads/redirect` sends the browser; `None` when not configured.
     pub fn authorize_url(&self, redirect_uri: &str, state: &str) -> Option<String> {
-        let (id, _) = self.app.as_ref()?;
+        let (id, _) = self.app.get()?;
         let params = [
             ("client_id", id.as_str()),
             ("redirect_uri", redirect_uri),
@@ -236,7 +257,7 @@ impl Threads {
 
     /// Swaps an authorization code for a short-lived token, then that for a 60-day one.
     pub async fn exchange(&self, code: &str, redirect_uri: &str) -> Result<Token, PostError> {
-        let Some((id, secret)) = &self.app else {
+        let Some((id, secret)) = self.app.get() else {
             return Err(failed("Threads is not set up."));
         };
         let form = [

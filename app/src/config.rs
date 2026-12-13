@@ -24,17 +24,6 @@ const DEFAULT_TEAM_STORAGE_BYTES: i64 = 5 << 30;
 const BLUESKY_APPVIEW: &str = "https://public.api.bsky.app";
 const PLC_DIRECTORY: &str = "https://plc.directory";
 
-/// Each OAuth provider and the env vars of its app; it is offered once both are set.
-const PROVIDER_APPS: [(&str, [&str; 2]); 7] = [
-    ("meta", ["META_APP_ID", "META_APP_SECRET"]),
-    ("threads", ["THREADS_APP_ID", "THREADS_APP_SECRET"]),
-    ("linkedin", ["LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET"]),
-    ("x", ["X_CLIENT_ID", "X_CLIENT_SECRET"]),
-    ("tiktok", ["TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET"]),
-    ("youtube", ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"]),
-    ("pinterest", ["PINTEREST_APP_ID", "PINTEREST_APP_SECRET"]),
-];
-
 /// No `Debug`: `database_url` carries a password.
 #[derive(Clone)]
 pub struct Config {
@@ -106,9 +95,6 @@ pub struct Config {
     /// `ENCRYPTION_KEY` (required): 32 bytes, base64. Seals platform tokens at rest.
     pub cipher: Arc<Cipher>,
     pub bluesky: Bluesky,
-    /// Every provider and whether it can be connected: Bluesky and Mastodon always, the others
-    /// once their app id and secret are set (`PROVIDER_APPS`).
-    pub providers: Vec<(&'static str, bool)>,
     /// `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (both or neither): Google sign-in, with
     /// the redirect URI `{BRAIN_URL}/auth/google/callback`.
     pub google: Option<Google>,
@@ -276,14 +262,6 @@ impl Config {
                 socialreins_core::email::normalize(&e).ok_or("CONTACT_TO: not an email address")
             })
             .transpose()?;
-        let mut providers = vec![("bluesky", true)];
-        providers.extend(
-            PROVIDER_APPS.map(|(name, vars)| (name, vars.iter().all(|v| var(v).is_some()))),
-        );
-        // Registered on each server as it is first connected: nothing to set up.
-        providers.push(("mastodon", true));
-        // Connected with the team's own bot token: nothing to set up.
-        providers.push(("telegram", true));
         Ok(Self {
             database_url,
             database_max_connections,
@@ -317,7 +295,6 @@ impl Config {
             webauthn,
             cipher: Arc::new(cipher),
             bluesky: Bluesky::new(BLUESKY_APPVIEW, PLC_DIRECTORY)?,
-            providers,
             google,
             turnstile,
             web_server_key: web_server_key(var("WEB_SERVER_KEY"))?,

@@ -55,7 +55,7 @@ async fn providers(State(app): State<AppState>) -> Json<serde_json::Value> {
         .ok()
         .map(|r| r.mode);
     Json(json!({
-        "google": app.google.is_some(),
+        "google": app.google.get().is_some(),
         "turnstile_site_key": turnstile_site_key,
         "signup": signup,
     }))
@@ -74,7 +74,7 @@ async fn start(
     ClientIp(ip): ClientIp,
     Query(q): Query<Start>,
 ) -> Response {
-    let Some(google) = &app.google else {
+    let Some(google) = app.google.get() else {
         return not_configured();
     };
     if !app.login_limiter.allow(&app.db, ip).await {
@@ -248,7 +248,7 @@ async fn callback(
     headers: HeaderMap,
     Query(q): Query<Callback>,
 ) -> Response {
-    let Some(google) = &app.google else {
+    let Some(google) = app.google.get() else {
         return not_configured();
     };
     let clear = named_cookie(&app, STATE_COOKIE, COOKIE_PATH, "", 0);
