@@ -1382,7 +1382,7 @@ async fn revoke(
 /// The unexpired invitation behind `secret`, while its inviter is still an owner or admin of
 /// the team. One whose inviter lost that right (or their account) is deleted and not returned.
 async fn live_invitation(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     secret: &str,
 ) -> Result<Option<team_invitations::Model>, DbErr> {
     let Some(inv) = team_invitations::Entity::find()
@@ -1475,6 +1475,20 @@ async fn accept(
     }
     let joined = async {
         let txn = app.db.begin().await?;
+        // The same team lock `change_member` takes, before the invitation: a demotion either
+        // finishes first and leaves no live invitation, or starts after this member is in.
+        if teams::Entity::find_by_id(inv.team_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        // Read the invitation again under the lock, so its inviter is checked as the team is now.
+        let Some(inv) = live_invitation(&txn, &secret).await? else {
+            return Ok(None);
+        };
         // Whoever deletes the row owns the invitation, so it is used once.
         let taken = team_invitations::Entity::delete_many()
             .filter(team_invitations::Column::Id.eq(inv.id))

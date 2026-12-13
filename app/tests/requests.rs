@@ -2115,7 +2115,10 @@ mod teams {
     use axum::http::Method;
     use axum_test::TestRequest;
     use chrono::{Duration, Utc};
-    use sea_orm::{ActiveValue::Set, DatabaseConnection};
+    use sea_orm::{
+        ActiveValue::Set, ConnectionTrait, DatabaseConnection, DbBackend, Statement,
+        TransactionTrait,
+    };
     use socialreins_brain::models::{sessions, social_sets, team_invitations, team_user, users};
     use socialreins_core::{team, token};
 
@@ -3910,6 +3913,70 @@ mod teams {
         let mut codes = [x.status_code().as_u16(), y.status_code().as_u16()];
         codes.sort();
         assert_eq!(codes, [200, 404]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn acceptance_rechecks_the_inviter_after_a_concurrent_demotion() {
+        let (s, db) = server_where(|_| {}).await;
+        let (_, owner, _) = user(&s, &db).await;
+        let team_id = current(&s, &owner).await["id"].as_str().unwrap().to_owned();
+        let (_, inviter_id) = joined(&s, &db, &team_id, "admin").await;
+        let (email, invitee, invitee_id) = user(&s, &db).await;
+        let secret = invitation(
+            &db,
+            &team_id,
+            &email,
+            "admin",
+            Some(inviter_id),
+            Duration::days(7),
+        )
+        .await;
+        let team = team_id.parse::<uuid::Uuid>().unwrap();
+
+        // A demotion is underway: it has the team lock, but its role change is not committed yet.
+        let txn = db.begin().await.unwrap();
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT 1 FROM teams WHERE id = $1 FOR UPDATE",
+            [team.into()],
+        ))
+        .await
+        .unwrap();
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE team_user SET role = 'member' WHERE team_id = $1 AND user_id = $2",
+            [team.into(), inviter_id.into()],
+        ))
+        .await
+        .unwrap();
+
+        // The demotion's cleanup and commit win the race against acceptance.
+        let demotion = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            txn.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "DELETE FROM team_invitations WHERE team_id = $1 AND invited_by = $2",
+                [team.into(), inviter_id.into()],
+            ))
+            .await
+            .unwrap();
+            txn.commit().await.unwrap();
+        });
+        let res = req(
+            &s,
+            Method::POST,
+            &format!("/v1/invitations/{secret}"),
+            &invitee,
+        )
+        .await;
+        demotion.await.unwrap();
+        assert_eq!(res.status_code(), 404, "{}", res.text());
+        assert!(team_user::Entity::find_by_id((team, invitee_id))
+            .one(&db)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
