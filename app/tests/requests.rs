@@ -2189,7 +2189,10 @@ mod teams {
     use axum::http::Method;
     use axum_test::TestRequest;
     use chrono::{Duration, Utc};
-    use sea_orm::{ActiveValue::Set, DatabaseConnection};
+    use sea_orm::{
+        ActiveValue::Set, ConnectionTrait, DatabaseConnection, DbBackend, Statement,
+        TransactionTrait,
+    };
     use socialreins_brain::models::{sessions, social_sets, team_invitations, team_user, users};
     use socialreins_core::{team, token};
 
@@ -2287,6 +2290,36 @@ mod teams {
             .await
             .unwrap();
         secret
+    }
+
+    /// Requests currently blocked on a team or membership row in this test database.
+    async fn lock_waiters(db: &DatabaseConnection) -> i64 {
+        let row = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT count(*) AS n FROM pg_stat_activity \
+                 WHERE datname = current_database() AND state = 'active' \
+                 AND wait_event_type = 'Lock' AND query ILIKE '%team%' \
+                 AND pid <> pg_backend_pid()"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        row.try_get::<i64>("", "n").unwrap()
+    }
+
+    /// Waits until `want` requests are blocked, so a test releases its lock at the right moment.
+    async fn wait_for_lock_waiters(db: &DatabaseConnection, want: i64) -> i64 {
+        let mut seen = 0;
+        for _ in 0..200 {
+            seen = lock_waiters(db).await;
+            if seen >= want {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        seen
     }
 
     /// A new user who joined `team_id` with `role`: (cookie, user id).
@@ -3984,6 +4017,78 @@ mod teams {
         let mut codes = [x.status_code().as_u16(), y.status_code().as_u16()];
         codes.sort();
         assert_eq!(codes, [200, 404]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn acceptance_rechecks_the_inviter_after_a_concurrent_demotion() {
+        let (s, db) = server_where(|_| {}).await;
+        let (_, owner, _) = user(&s, &db).await;
+        let team_id = current(&s, &owner).await["id"].as_str().unwrap().to_owned();
+        let (_, inviter_id) = joined(&s, &db, &team_id, "admin").await;
+        let (email, invitee, invitee_id) = user(&s, &db).await;
+        let secret = invitation(
+            &db,
+            &team_id,
+            &email,
+            "admin",
+            Some(inviter_id),
+            Duration::days(7),
+        )
+        .await;
+        let team = team_id.parse::<uuid::Uuid>().unwrap();
+
+        // A demotion is underway: it has the team lock, but its role change is not committed yet.
+        let txn = db.begin().await.unwrap();
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT 1 FROM teams WHERE id = $1 FOR UPDATE",
+            [team.into()],
+        ))
+        .await
+        .unwrap();
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE team_user SET role = 'member' WHERE team_id = $1 AND user_id = $2",
+            [team.into(), inviter_id.into()],
+        ))
+        .await
+        .unwrap();
+
+        // The demotion does not delete the invitation: acceptance must reject it itself.
+        let s = std::sync::Arc::new(s);
+        let accept_secret = secret.clone();
+        let acceptance = tokio::spawn(async move {
+            req(
+                &s,
+                Method::POST,
+                &format!("/v1/invitations/{accept_secret}"),
+                &invitee,
+            )
+            .await
+        });
+        let blocked = wait_for_lock_waiters(&db, 1).await;
+        txn.commit().await.unwrap();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), acceptance)
+            .await
+            .expect("acceptance did not finish")
+            .unwrap();
+        assert_eq!(blocked, 1, "acceptance waited for the team lock");
+        assert_eq!(res.status_code(), 404, "{}", res.text());
+        assert!(team_user::Entity::find_by_id((team, invitee_id))
+            .one(&db)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            team_invitations::Entity::find()
+                .filter(team_invitations::Column::TokenHash.eq(token::hash(&secret)))
+                .count(&db)
+                .await
+                .unwrap(),
+            0,
+            "acceptance also removed the invitation whose inviter lost rights"
+        );
     }
 
     #[tokio::test]
@@ -51631,7 +51736,7 @@ mod teams {
 
     mod plan_limits_api {
         use super::*;
-        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
 
         async fn subscribe(db: &DatabaseConnection, team: &str, plan: &str) {
             db.execute_raw(Statement::from_sql_and_values(
@@ -51909,6 +52014,80 @@ mod teams {
             // The upgrade frees seats.
             subscribe(&db, &team, "automation").await;
             assert_eq!(invite(unique_email()).await.0, 201);
+        }
+
+        /// Two accepts racing for the last seat: the team lock serializes the check, so only one joins.
+        #[tokio::test]
+        #[serial]
+        async fn invitation_accepts_do_not_pass_the_member_limit() {
+            let (s, db) = server_where(|c| c.billing_enabled = true).await;
+            let (_, owner, owner_id) = user(&s, &db).await;
+            let team = current(&s, &owner).await["id"].as_str().unwrap().to_owned();
+            let team_id = team.parse::<uuid::Uuid>().unwrap();
+            subscribe(&db, &team, "scheduler").await;
+            joined(&s, &db, &team, "member").await;
+            let (email_a, cookie_a, _) = user(&s, &db).await;
+            let (email_b, cookie_b, _) = user(&s, &db).await;
+            let a = invitation(
+                &db,
+                &team,
+                &email_a,
+                "member",
+                Some(owner_id),
+                Duration::days(7),
+            )
+            .await;
+            let b = invitation(
+                &db,
+                &team,
+                &email_b,
+                "member",
+                Some(owner_id),
+                Duration::days(7),
+            )
+            .await;
+
+            // Hold the team lock, start both accepts, and release it only once both are waiting.
+            let txn = db.begin().await.unwrap();
+            txn.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT 1 FROM teams WHERE id = $1 FOR UPDATE",
+                [team_id.into()],
+            ))
+            .await
+            .unwrap();
+            let s = std::sync::Arc::new(s);
+            let accept = |secret: String, cookie: String| {
+                let s = std::sync::Arc::clone(&s);
+                async move {
+                    req(
+                        &s,
+                        Method::POST,
+                        &format!("/v1/invitations/{secret}"),
+                        &cookie,
+                    )
+                    .await
+                }
+            };
+            let first = tokio::spawn(accept(a, cookie_a));
+            let second = tokio::spawn(accept(b, cookie_b));
+            let blocked = wait_for_lock_waiters(&db, 2).await;
+            txn.commit().await.unwrap();
+            let pair = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                (first.await.unwrap(), second.await.unwrap())
+            })
+            .await
+            .expect("acceptance did not finish");
+            assert_eq!(blocked, 2, "both accepts reached the team lock");
+            let mut codes = [pair.0.status_code().as_u16(), pair.1.status_code().as_u16()];
+            codes.sort();
+            assert_eq!(codes, [200, 402]);
+            let members = team_user::Entity::find()
+                .filter(team_user::Column::TeamId.eq(team_id))
+                .count(&db)
+                .await
+                .unwrap();
+            assert_eq!(members, 3);
         }
 
         /// A new account past the plan's limit is refused and not saved; reconnecting one the
