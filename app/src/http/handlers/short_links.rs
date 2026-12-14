@@ -1,17 +1,17 @@
 //! Short links (`crate::services::short_links`): where a code goes, for the web app's `/l/<code>`
 //! redirect (no sign-in, and the one place a click is counted), and a post's own links with
 //! their clicks. The admin switch for one link is in `admin.rs`.
-use crate::bridge::Old;
 use crate::database::FromQueryResult;
 use crate::database::{ConnectionTrait, DbBackend, DbErr, Statement};
 use axum::{
-    extract::{Path, State},
+    extract::Path,
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use socialreins_core::{bio, short};
 
+use crate::http::extract::State;
 use crate::http::handlers::api_tokens::Actor;
 use crate::http::handlers::auth::internal;
 use crate::http::handlers::posts::{self, PostId, ID_PARAM};
@@ -61,12 +61,12 @@ const RESOLVE: &str = "WITH l AS (SELECT id, url, disabled_at FROM short_links W
     responses((status = 200, body = Destination), (status = 404, body = Error),
         (status = 410, body = Error), (status = 429, body = Error)))]
 pub async fn resolve(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Path(code): Path<String>,
 ) -> Response {
-    if !app.is_web_server(&headers) && !app.short_link_limiter.allow(&app.db, ip).await {
+    if !app.site.is_web_server(&headers) && !app.limiters.short_link.allow(&app.db, ip).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let mut res = found(&app, &headers, &code).await;
@@ -122,11 +122,7 @@ async fn found(app: &AppState, headers: &HeaderMap, code: &str) -> Response {
     params(("id" = String, Path, description = ID_PARAM)),
     responses((status = 200, body = ShortLinks), (status = 401, body = Error),
         (status = 404, body = Error)))]
-pub async fn of_post(
-    Old(State(app)): Old<State<AppState>>,
-    Old(a): Old<Actor>,
-    Old(PostId(id)): Old<PostId>,
-) -> Response {
+pub async fn of_post(State(app): State<AppState>, a: Actor, PostId(id): PostId) -> Response {
     let read = async {
         if posts::find(&app.db, &a, id).await?.is_none() {
             return Ok::<_, DbErr>(None);
@@ -136,7 +132,10 @@ pub async fn of_post(
               AS clicks, \
             l.disabled_at IS NOT NULL AS disabled, l.created_at \
             FROM short_links l WHERE l.post_id = $1 ORDER BY l.created_at, l.id";
-        let stmt = sql(list, vec![id.into(), app.short_link_base.clone().into()]);
+        let stmt = sql(
+            list,
+            vec![id.into(), app.site.short_link_base.clone().into()],
+        );
         Ok(Some(ShortLink::find_by_statement(stmt).all(&app.db).await?))
     };
     match read.await {

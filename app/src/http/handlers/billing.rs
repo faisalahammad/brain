@@ -2,16 +2,15 @@
 //! plan to show Upgrade); the payment provider writes them through its webhook, which comes
 //! with the checkout. With `BILLING_ENABLED` off, `GET /team/billing` says `enabled: false` and
 //! everything is allowed.
-use crate::bridge::Old;
 use crate::database::{ConnectionTrait, DbBackend, Statement};
 use axum::{
-    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use chrono::{DateTime, Utc};
 
+use crate::http::extract::State;
 use crate::http::handlers::auth::internal;
 use crate::http::handlers::teams::InTeam;
 use crate::http::resources::billing::{Billing, Credits, Plan, PlanChange, PlanLimits, Usage};
@@ -58,7 +57,7 @@ pub(crate) fn plan_limit(limit: Limit) -> Response {
 /// `Some(reply)` when the team's plan has no automation (automations, broadcasts and
 /// newsletters); `None` when it does, or billing is off.
 pub(crate) async fn needs_automation(app: &AppState, team: uuid::Uuid) -> Option<Response> {
-    match billing::limits_of(app.billing_enabled, &app.db, team).await {
+    match billing::limits_of(app.site.billing_enabled, &app.db, team).await {
         Ok(l) if l.automation => None,
         Ok(_) => Some(plan_limit(Limit::Automation)),
         Err(e) => Some(internal(e, "plan read")),
@@ -68,7 +67,7 @@ pub(crate) async fn needs_automation(app: &AppState, team: uuid::Uuid) -> Option
 /// `Some(402 plan_limit "plan")` when billing is on and the team has no live plan: publishing
 /// now or retrying waits for one. `None` otherwise.
 pub(crate) async fn needs_plan(app: &AppState, team: uuid::Uuid) -> Option<Response> {
-    if !app.billing_enabled {
+    if !app.site.billing_enabled {
         return None;
     }
     match billing::has_plan(&app.db, team).await {
@@ -120,7 +119,7 @@ async fn scheduled_change(
 /// The current team's plan, what it allows and what it uses. Any member.
 #[utoipa::path(get, path = "/team/billing", tag = "billing",
     responses((status = 200, body = Billing), (status = 401, body = Error)))]
-pub async fn show(Old(State(app)): Old<State<AppState>>, Old(t): Old<InTeam>) -> Response {
+pub async fn show(State(app): State<AppState>, t: InTeam) -> Response {
     let sub = match billing::subscription(&app.db, t.team.id).await {
         Ok(s) => s,
         Err(e) => return internal(e, "billing read"),
@@ -158,10 +157,10 @@ pub async fn show(Old(State(app)): Old<State<AppState>>, Old(t): Old<InTeam>) ->
         );
     let next = scheduled_change(&app, sub.as_ref()).await;
     Json(Billing {
-        enabled: app.billing_enabled,
+        enabled: app.site.billing_enabled,
         trial_available,
         offers: app.stripe.offers().into_iter().map(String::from).collect(),
-        limits: limits(billing::effective(app.billing_enabled, sub.as_ref())),
+        limits: limits(billing::effective(app.site.billing_enabled, sub.as_ref())),
         plan: sub.map(|s| Plan {
             id: s.plan_id,
             name: s.plan_name,
@@ -188,7 +187,7 @@ pub async fn show(Old(State(app)): Old<State<AppState>>, Old(t): Old<InTeam>) ->
 /// The current team's credit balances. Any member.
 #[utoipa::path(get, path = "/team/credits", tag = "billing",
     responses((status = 200, body = Credits), (status = 401, body = Error)))]
-pub async fn credits(Old(State(app)): Old<State<AppState>>, Old(t): Old<InTeam>) -> Response {
+pub async fn credits(State(app): State<AppState>, t: InTeam) -> Response {
     let read = |kind| billing::balance(&app.db, t.team.id, kind);
     match (read(Kind::X).await, read(Kind::Ai).await) {
         (Ok(x), Ok(ai)) => Json(Credits { x, ai }).into_response(),

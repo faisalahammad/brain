@@ -2,9 +2,9 @@
 //! account without email. Off unless `REVIEW_LOGIN_TOKEN` is set; unset or wrong token is the
 //! same bare 404. The demo user is never an admin, and it signs in even when
 //! `REGISTRATION_DISABLED` is on, because the operator configured it by setting the token.
-use crate::bridge::Old;
+use crate::http::extract::State;
 use axum::{
-    extract::{Path, State},
+    extract::Path,
     http::{header, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
@@ -24,14 +24,14 @@ fn not_found() -> Response {
 }
 
 pub async fn review_login(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
     Path(secret): Path<String>,
 ) -> Response {
-    let Some(want) = &app.review_login_token else {
+    let Some(want) = &app.site.review_login_token else {
         return not_found();
     };
-    if !app.login_limiter.allow(&app.db, ip).await {
+    if !app.limiters.login.allow(&app.db, ip).await {
         return error(StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response();
     }
     // Hashing first makes the compared strings the same length whatever was sent.
@@ -53,7 +53,7 @@ pub async fn review_login(
                 (header::SET_COOKIE, cookie),
                 (header::CACHE_CONTROL, "no-store".into()),
             ],
-            Redirect::to(&format!("{}/app", app.web_url)),
+            Redirect::to(&format!("{}/app", app.site.web_url)),
         )
             .into_response(),
         Err(e) => internal(e, "review session"),

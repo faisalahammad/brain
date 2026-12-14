@@ -5,13 +5,9 @@
 //! uses the Google client of sign-in but its own redirect URI, state and cookie, so it never
 //! signs anyone in. The refresh token is kept sealed in `meta`; `fresh_token` renews the access
 //! token whenever a call is about to be made with one near its end.
-use crate::bridge::Old;
 use crate::database::{ConnectionTrait, DbBackend, Statement};
-use axum::{
-    extract::{Query, State},
-    http::HeaderMap,
-    response::Response,
-};
+use crate::http::extract::State;
+use axum::{extract::Query, http::HeaderMap, response::Response};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{Duration, Utc};
 use uuid::Uuid;
@@ -28,13 +24,10 @@ const PROVIDER: &str = "youtube";
 const RENEW_WITHIN: Duration = Duration::minutes(20);
 
 /// `GET /connections/youtube/redirect`: owners and admins of the current team only.
-pub async fn start(
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<Result<InTeam, Reply>>,
-) -> Response {
-    let how = (PROVIDER, app.youtube.configured());
+pub async fn start(State(app): State<AppState>, t: Result<InTeam, Reply>) -> Response {
+    let how = (PROVIDER, app.connectors.youtube.configured());
     oauth::start(&app, t, how, |uri, state| {
-        app.youtube.authorize_url(uri, state)
+        app.connectors.youtube.authorize_url(uri, state)
     })
     .await
 }
@@ -68,7 +61,7 @@ pub async fn fresh_token(app: &AppState, account: &SocialAccount) -> Result<Stri
     let Some(refresh) = unseal(app, account) else {
         return Err(PostError::Reconnect);
     };
-    let token = app.youtube.refresh(&refresh).await?;
+    let token = app.connectors.youtube.refresh(&refresh).await?;
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         "UPDATE social_accounts SET access_token = $2, \
@@ -94,6 +87,7 @@ async fn fetch(
     code: &str,
 ) -> Result<(Token, String, crate::services::connectors::youtube::Channel), &'static str> {
     let exchanged = app
+        .connectors
         .youtube
         .exchange(code, &oauth::redirect_uri(app, PROVIDER))
         .await;
@@ -115,7 +109,7 @@ async fn fetch(
         tracing::warn!("youtube sent no refresh token");
         return Err("youtube_failed");
     };
-    match app.youtube.channel(&token.access_token).await {
+    match app.connectors.youtube.channel(&token.access_token).await {
         Ok(Some(channel)) => Ok((token, refresh, channel)),
         Ok(None) => Err("no_channel"),
         Err(e) => {
@@ -137,11 +131,11 @@ fn log(e: &PostError, step: &str) {
 /// `GET /connect/youtube/callback`: Google sends the browser here with `code` and `state`, or
 /// with `error` when the user said no.
 pub async fn callback(
-    Old(State(app)): Old<State<AppState>>,
+    State(app): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<Callback>,
 ) -> Response {
-    let how = (PROVIDER, app.youtube.configured());
+    let how = (PROVIDER, app.connectors.youtube.configured());
     let (team_id, user_id, code) = match oauth::finish(&app, &headers, q, how).await {
         Ok(found) => found,
         Err(landing) => return *landing,

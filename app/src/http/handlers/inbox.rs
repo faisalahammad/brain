@@ -3,14 +3,14 @@
 //! team has an "All" inbox (made on first list) that holds every item and cannot be changed or
 //! deleted. A custom inbox holds the items of its accounts (`inbox_accounts`; an account may be
 //! in several), narrowed by its `filters`.
-use crate::bridge::{Old, OldBody};
+use crate::http::extract::State;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::database::{
     ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, Statement, TransactionTrait, Value,
 };
 use axum::{
-    extract::{rejection::QueryRejection, Query, State},
+    extract::{rejection::QueryRejection, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -853,7 +853,7 @@ pub fn open_counts_sql(team_id: Uuid, inboxes: &[(Option<Uuid>, Filters)]) -> St
 /// `open_count`. Makes "All" when it is missing.
 #[utoipa::path(get, path = "/inboxes", tag = "inbox",
     responses((status = 200, body = [Inbox]), (status = 401, body = Error)))]
-pub async fn list(Old(State(app)): Old<State<AppState>>, Old(t): Old<InTeam>) -> Response {
+pub async fn list(State(app): State<AppState>, t: InTeam) -> Response {
     let found = async {
         // `WHERE NOT EXISTS`: a proposed row takes a number from the identity, kept or not.
         let (all_id, team) = (Uuid::now_v7(), t.team.id);
@@ -922,10 +922,10 @@ pub async fn list(Old(State(app)): Old<State<AppState>>, Old(t): Old<InTeam>) ->
         (status = 402, body = Error), (status = 403, body = Error), (status = 409, body = Error),
         (status = 422, body = Error)))]
 pub async fn create(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    OldBody(Body(input)): OldBody<Body<InboxInput>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    Body(input): Body<InboxInput>,
 ) -> Response {
     if !t.role.manages() {
         return forbidden();
@@ -936,7 +936,7 @@ pub async fn create(
             Err(res) => return Ok(Err(res)),
         };
         let team = t.team.id;
-        let limits = billing::limits_of(app.billing_enabled, &app.db, team).await?;
+        let limits = billing::limits_of(app.site.billing_enabled, &app.db, team).await?;
         let (id, name, filters) = (Uuid::now_v7(), c.name, serde_json::json!(c.filters));
         let account_ids = c.account_ids;
         let ids = account_ids.clone();
@@ -990,10 +990,10 @@ pub async fn create(
         (status = 403, body = Error), (status = 404, body = Error), (status = 409, body = Error),
         (status = 422, body = Error)))]
 pub async fn update(
-    Old(_): Old<FromWeb>,
-    Old(t): Old<InTeam>,
-    Old(InboxId(id)): Old<InboxId>,
-    OldBody(Body(input)): OldBody<Body<InboxInput>>,
+    _: FromWeb,
+    t: InTeam,
+    InboxId(id): InboxId,
+    Body(input): Body<InboxInput>,
 ) -> Response {
     if !t.role.manages() {
         return forbidden();
@@ -1036,11 +1036,7 @@ pub async fn update(
 #[utoipa::path(delete, path = "/inboxes/{id}", tag = "inbox", params(("id" = String, Path, description = ID_PARAM)),
     responses((status = 204), (status = 401, body = Error), (status = 403, body = Error),
         (status = 404, body = Error), (status = 409, body = Error)))]
-pub async fn destroy(
-    Old(_): Old<FromWeb>,
-    Old(t): Old<InTeam>,
-    Old(InboxId(id)): Old<InboxId>,
-) -> Response {
+pub async fn destroy(_: FromWeb, t: InTeam, InboxId(id): InboxId) -> Response {
     if !t.role.manages() {
         return forbidden();
     }
@@ -1498,10 +1494,10 @@ fn checked_narrow<'a>(
     responses((status = 200, body = ItemPage), (status = 401, body = Error),
         (status = 404, body = Error), (status = 422, body = Error)))]
 pub async fn items(
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(InboxId(id)): Old<InboxId>,
-    Old(q): Old<Result<Query<ItemQuery>, QueryRejection>>,
+    State(app): State<AppState>,
+    t: InTeam,
+    InboxId(id): InboxId,
+    q: Result<Query<ItemQuery>, QueryRejection>,
 ) -> Response {
     let Ok(Query(q)) = q else {
         return reply(StatusCode::UNPROCESSABLE_ENTITY, "invalid_query");
@@ -1639,7 +1635,7 @@ pub async fn items(
             }
             counts
         };
-        let mut items = items_json(&app.db, rows, app.meta.human_agent).await?;
+        let mut items = items_json(&app.db, rows, app.connectors.meta.human_agent).await?;
         for (item, c) in items.iter_mut().zip(conversations) {
             item.conversation = Some(c);
         }
@@ -1666,10 +1662,10 @@ pub async fn items(
     responses((status = 200, body = Count), (status = 401, body = Error),
         (status = 404, body = Error), (status = 422, body = Error)))]
 pub async fn count(
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(InboxId(id)): Old<InboxId>,
-    Old(q): Old<Result<Query<CountQuery>, QueryRejection>>,
+    State(app): State<AppState>,
+    t: InTeam,
+    InboxId(id): InboxId,
+    q: Result<Query<CountQuery>, QueryRejection>,
 ) -> Response {
     let Ok(Query(q)) = q else {
         return reply(StatusCode::UNPROCESSABLE_ENTITY, "invalid_query");
@@ -1748,9 +1744,9 @@ pub async fn count(
     responses((status = 200, body = CommentCounts), (status = 401, body = Error),
         (status = 422, body = Error)))]
 pub async fn comment_counts(
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(q): Old<Result<Query<CommentCountsQuery>, QueryRejection>>,
+    State(app): State<AppState>,
+    t: InTeam,
+    q: Result<Query<CommentCountsQuery>, QueryRejection>,
 ) -> Response {
     let Ok(Query(q)) = q else {
         return reply(StatusCode::UNPROCESSABLE_ENTITY, "invalid_query");
@@ -1829,11 +1825,7 @@ pub async fn comment_counts(
 #[utoipa::path(get, path = "/inbox-items/{id}", tag = "inbox", params(("id" = String, Path, description = ID_PARAM)),
     responses((status = 200, body = Item), (status = 401, body = Error),
         (status = 404, body = Error)))]
-pub async fn show_item(
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(ItemId(id)): Old<ItemId>,
-) -> Response {
+pub async fn show_item(State(app): State<AppState>, t: InTeam, ItemId(id): ItemId) -> Response {
     let found = async {
         match find_item(&app.db, t.team.id, id).await? {
             Some(i) => {
@@ -1843,7 +1835,9 @@ pub async fn show_item(
                 crate::http::task::spawn(
                     async move { meta_inbox::mark_seen(&seen.0, &seen.1).await },
                 );
-                item_json(&app.db, i, app.meta.human_agent).await.map(Some)
+                item_json(&app.db, i, app.connectors.meta.human_agent)
+                    .await
+                    .map(Some)
             }
             None => Ok(None),
         }
@@ -1863,10 +1857,10 @@ pub async fn show_item(
     responses((status = 200, body = ConversationPage), (status = 401, body = Error),
         (status = 404, body = Error), (status = 422, body = Error)))]
 pub async fn conversation(
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(ItemId(id)): Old<ItemId>,
-    Old(q): Old<Result<Query<ConversationQuery>, QueryRejection>>,
+    State(app): State<AppState>,
+    t: InTeam,
+    ItemId(id): ItemId,
+    q: Result<Query<ConversationQuery>, QueryRejection>,
 ) -> Response {
     let Ok(Query(q)) = q else {
         return reply(StatusCode::UNPROCESSABLE_ENTITY, "invalid_query");
@@ -1896,7 +1890,7 @@ pub async fn conversation(
         let has_more = rows.len() as u64 > limit;
         rows.truncate(limit as usize);
         rows.reverse();
-        let items = items_json(&app.db, rows, app.meta.human_agent).await?;
+        let items = items_json(&app.db, rows, app.connectors.meta.human_agent).await?;
         Ok::<_, DbErr>(Ok(ConversationPage { items, has_more }))
     };
     match found.await {
@@ -1917,11 +1911,7 @@ const MAX_REPLY_DEPTH: i32 = 10;
     params(("id" = String, Path, description = ID_PARAM)),
     responses((status = 200, body = ReplyItems), (status = 401, body = Error),
         (status = 404, body = Error)))]
-pub async fn item_replies(
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(ItemId(id)): Old<ItemId>,
-) -> Response {
+pub async fn item_replies(State(app): State<AppState>, t: InTeam, ItemId(id): ItemId) -> Response {
     let found = async {
         let Some(item) = find_item(&app.db, t.team.id, id).await? else {
             return Ok(None);
@@ -1965,7 +1955,9 @@ pub async fn item_replies(
             .get()
             .await
             .map_err(db_err)?;
-        Ok::<_, DbErr>(Some(items_json(&app.db, rows, app.meta.human_agent).await?))
+        Ok::<_, DbErr>(Some(
+            items_json(&app.db, rows, app.connectors.meta.human_agent).await?,
+        ))
     };
     match found.await {
         Ok(Some(items)) => Json(ReplyItems { items }).into_response(),
@@ -1983,11 +1975,7 @@ pub async fn item_replies(
     params(("id" = String, Path, description = ID_PARAM)),
     responses((status = 200, body = ThreadContext), (status = 401, body = Error),
         (status = 404, body = Error), (status = 422, body = Error), (status = 429, body = Error)))]
-pub async fn thread(
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(ItemId(id)): Old<ItemId>,
-) -> Response {
+pub async fn thread(State(app): State<AppState>, t: InTeam, ItemId(id): ItemId) -> Response {
     let item = match find_item(&app.db, t.team.id, id).await {
         Ok(Some(i)) => i,
         Ok(None) => return not_found(),
@@ -2005,7 +1993,7 @@ pub async fn thread(
     let Some(uri) = uri.filter(|_| item.platform == "bluesky") else {
         return reply(StatusCode::UNPROCESSABLE_ENTITY, "not_a_thread");
     };
-    if !app.live_limiter.hit(&app.db, t.current.0.id).await {
+    if !app.limiters.live.hit(&app.db, t.current.0.id).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let account = match SocialAccount::find(item.social_account_id)
@@ -2047,7 +2035,7 @@ pub async fn thread(
 /// The thread context of a Threads reply or mention: the posts it answers, read as the account
 /// sees them (`threads_inbox::above`).
 async fn threads_thread(app: &AppState, t: &InTeam, item: &InboxItem) -> Response {
-    if !app.live_limiter.hit(&app.db, t.current.0.id).await {
+    if !app.limiters.live.hit(&app.db, t.current.0.id).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let account = match SocialAccount::find(item.social_account_id)
@@ -2092,11 +2080,11 @@ async fn threads_thread(app: &AppState, t: &InTeam, item: &InboxItem) -> Respons
     responses((status = 200, body = Item), (status = 401, body = Error),
         (status = 403, body = Error), (status = 404, body = Error), (status = 422, body = Error)))]
 pub async fn change_item(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(ItemId(id)): Old<ItemId>,
-    OldBody(Body(input)): OldBody<Body<ItemChange>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    ItemId(id): ItemId,
+    Body(input): Body<ItemChange>,
 ) -> Response {
     let unprocessable = |code| reply(StatusCode::UNPROCESSABLE_ENTITY, code);
     if input.state.is_none() && input.assigned_to.is_none() && !input.discard_draft {
@@ -2131,7 +2119,7 @@ pub async fn change_item(
         }
         txn.commit().await?;
         Ok::<_, DbErr>(Ok(match find_item(&app.db, t.team.id, id).await? {
-            Some(i) => Some(item_json(&app.db, i, app.meta.human_agent).await?),
+            Some(i) => Some(item_json(&app.db, i, app.connectors.meta.human_agent).await?),
             None => None,
         }))
     };
@@ -2255,10 +2243,10 @@ fn not_found_ids(ids: &[Uuid]) -> Response {
     responses((status = 200, body = BulkChanged), (status = 401, body = Error),
         (status = 403, body = Error), (status = 404, body = ForeignIds), (status = 422, body = Error)))]
 pub async fn bulk_change(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    OldBody(Body(input)): OldBody<Body<BulkChange>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    Body(input): Body<BulkChange>,
 ) -> Response {
     let unprocessable = |code| reply(StatusCode::UNPROCESSABLE_ENTITY, code);
     if input.state.is_none() && input.assigned_to.is_none() {
@@ -2365,11 +2353,11 @@ fn send_error(e: &InboxError) -> Response {
         (status = 403, body = Error), (status = 404, body = Error), (status = 409, body = Error),
         (status = 422, body = Error), (status = 429, body = Error)))]
 pub async fn send_reply(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(ItemId(id)): Old<ItemId>,
-    OldBody(Body(input)): OldBody<Body<ReplyInput>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    ItemId(id): ItemId,
+    Body(input): Body<ReplyInput>,
 ) -> Response {
     reply_now(&app, t.team.id, t.current.0.id, id, input).await
 }
@@ -2398,7 +2386,7 @@ pub(crate) async fn reply_now(
     if item.platform != "x" && !inbox::fits_on(&item.platform, via, text) {
         return reply(StatusCode::UNPROCESSABLE_ENTITY, "invalid_text");
     }
-    if !app.post_limiter.hit(&app.db, user_id).await {
+    if !app.limiters.post.hit(&app.db, user_id).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let account = match SocialAccount::find(item.social_account_id)
@@ -2481,7 +2469,7 @@ pub(crate) async fn reply_now(
         }
     }
     match find_item(&app.db, team_id, id).await {
-        Ok(Some(i)) => match item_json(&app.db, i, app.meta.human_agent).await {
+        Ok(Some(i)) => match item_json(&app.db, i, app.connectors.meta.human_agent).await {
             Ok(i) => (StatusCode::CREATED, Json(i)).into_response(),
             Err(e) => internal(e, "inbox item read"),
         },
@@ -2500,11 +2488,11 @@ pub(crate) async fn reply_now(
     responses((status = 202, body = ReplyJob), (status = 401, body = Error),
         (status = 403, body = Error), (status = 404, body = Error), (status = 409, body = Error)))]
 pub async fn queue_reply(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(ItemId(id)): Old<ItemId>,
-    OldBody(Body(input)): OldBody<Body<ReplyInput>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    ItemId(id): ItemId,
+    Body(input): Body<ReplyInput>,
 ) -> Response {
     match find_item(&app.db, t.team.id, id).await {
         Ok(Some(_)) => {}
@@ -2552,9 +2540,9 @@ pub async fn queue_reply(
     responses((status = 200, body = ReplyJob), (status = 401, body = Error),
         (status = 404, body = Error)))]
 pub async fn show_reply_job(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> Response {
     let stmt = Statement::from_sql_and_values(
@@ -2586,7 +2574,7 @@ pub async fn show_reply_job(
     if job.state == "sent" {
         // The item with its reply on it, as the reply route answers, so the web app needs no second read.
         match find_item(&app.db, t.team.id, job.inbox_item_id).await {
-            Ok(Some(i)) => match item_json(&app.db, i, app.meta.human_agent).await {
+            Ok(Some(i)) => match item_json(&app.db, i, app.connectors.meta.human_agent).await {
                 Ok(i) => job.item = Some(i),
                 Err(e) => return internal(e, "inbox item read"),
             },
@@ -2605,17 +2593,17 @@ pub async fn show_reply_job(
     responses((status = 200, body = StillThere), (status = 401, body = Error),
         (status = 404, body = Error), (status = 429, body = Error)))]
 pub async fn check_item(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(ItemId(id)): Old<ItemId>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    ItemId(id): ItemId,
 ) -> Response {
     let (item, account) = match item_and_account(&app, t.team.id, id).await {
         Ok(Some(found)) => found,
         Ok(None) => return not_found(),
         Err(e) => return internal(e, "inbox item read"),
     };
-    if !app.moderate_limiter.hit(&app.db, t.current.0.id).await {
+    if !app.limiters.moderate.hit(&app.db, t.current.0.id).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let exists = meta_inbox::still_there(&app, &account, &item).await;
@@ -2630,12 +2618,8 @@ pub async fn check_item(
 #[utoipa::path(post, path = "/inbox/refresh", tag = "inbox",
     responses((status = 200, body = Refreshed), (status = 401, body = Error),
         (status = 429, body = Error)))]
-pub async fn refresh(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-) -> Response {
-    if !app.live_limiter.hit(&app.db, t.current.0.id).await {
+pub async fn refresh(_: FromWeb, State(app): State<AppState>, t: InTeam) -> Response {
+    if !app.limiters.live.hit(&app.db, t.current.0.id).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     match meta_inbox::refresh_team(&app, t.team.id).await {
@@ -2651,17 +2635,17 @@ pub async fn refresh(
     responses((status = 200, body = Item), (status = 401, body = Error),
         (status = 404, body = Error), (status = 409, body = Error), (status = 429, body = Error)))]
 pub async fn settle_item_gone(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(ItemId(id)): Old<ItemId>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    ItemId(id): ItemId,
 ) -> Response {
     let (item, account) = match item_and_account(&app, t.team.id, id).await {
         Ok(Some(found)) => found,
         Ok(None) => return not_found(),
         Err(e) => return internal(e, "inbox item read"),
     };
-    if !app.moderate_limiter.hit(&app.db, t.current.0.id).await {
+    if !app.limiters.moderate.hit(&app.db, t.current.0.id).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     match meta_inbox::still_there(&app, &account, &item).await {
@@ -2673,7 +2657,7 @@ pub async fn settle_item_gone(
         return internal(e, "inbox item gone");
     }
     match find_item(&app.db, t.team.id, id).await {
-        Ok(Some(i)) => match item_json(&app.db, i, app.meta.human_agent).await {
+        Ok(Some(i)) => match item_json(&app.db, i, app.connectors.meta.human_agent).await {
             Ok(i) => Json(i).into_response(),
             Err(e) => internal(e, "inbox item read"),
         },
@@ -2708,11 +2692,11 @@ async fn item_and_account(
         (status = 403, body = Error), (status = 404, body = Error), (status = 422, body = Error),
         (status = 429, body = Error)))]
 pub async fn moderate_item(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(ItemId(id)): Old<ItemId>,
-    OldBody(Body(input)): OldBody<Body<ModerateInput>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    ItemId(id): ItemId,
+    Body(input): Body<ModerateInput>,
 ) -> Response {
     let item = match find_item(&app.db, t.team.id, id).await {
         Ok(Some(i)) => i,
@@ -2745,7 +2729,7 @@ pub async fn moderate_item(
         Ok(None) => return not_found(),
         Err(e) => return internal(e, "account read"),
     };
-    if !app.moderate_limiter.hit(&app.db, t.current.0.id).await {
+    if !app.limiters.moderate.hit(&app.db, t.current.0.id).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let done = match (meta_action, yt_action, input.reply_id) {
@@ -2760,7 +2744,7 @@ pub async fn moderate_item(
         Err(e) => return internal(e, "inbox moderation"),
     }
     match find_item(&app.db, t.team.id, id).await {
-        Ok(Some(i)) => match item_json(&app.db, i, app.meta.human_agent).await {
+        Ok(Some(i)) => match item_json(&app.db, i, app.connectors.meta.human_agent).await {
             Ok(i) => Json(i).into_response(),
             Err(e) => internal(e, "inbox item read"),
         },
@@ -2780,11 +2764,11 @@ pub async fn moderate_item(
     responses((status = 200, body = Item), (status = 401, body = Error),
         (status = 404, body = Error), (status = 422, body = Error), (status = 429, body = Error)))]
 pub async fn react_item(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(ItemId(id)): Old<ItemId>,
-    OldBody(Body(input)): OldBody<Body<ReactionInput>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    ItemId(id): ItemId,
+    Body(input): Body<ReactionInput>,
 ) -> Response {
     let emoji = input.emoji.as_deref().map(str::trim);
     if emoji.is_some_and(|e| !meta_inbox::valid_emoji(e)) {
@@ -2806,7 +2790,7 @@ pub async fn react_item(
         Ok(None) => return not_found(),
         Err(e) => return internal(e, "account read"),
     };
-    if !app.moderate_limiter.hit(&app.db, t.current.0.id).await {
+    if !app.limiters.moderate.hit(&app.db, t.current.0.id).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let done = if item.platform == "telegram" {
@@ -2820,7 +2804,7 @@ pub async fn react_item(
         Err(e) => return internal(e, "inbox reaction"),
     }
     match find_item(&app.db, t.team.id, id).await {
-        Ok(Some(i)) => match item_json(&app.db, i, app.meta.human_agent).await {
+        Ok(Some(i)) => match item_json(&app.db, i, app.connectors.meta.human_agent).await {
             Ok(i) => Json(i).into_response(),
             Err(e) => internal(e, "inbox item read"),
         },
@@ -2848,10 +2832,10 @@ pub async fn react_item(
         (status = 403, body = Error), (status = 404, body = ForeignIds),
         (status = 422, body = Error)))]
 pub async fn bulk_moderate(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    OldBody(Body(input)): OldBody<Body<BulkModerateInput>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    Body(input): Body<BulkModerateInput>,
 ) -> Response {
     let unprocessable = |code| reply(StatusCode::UNPROCESSABLE_ENTITY, code);
     // What the action is, and which network's call it goes to.
@@ -2985,7 +2969,7 @@ pub async fn bulk_moderate(
         }
         // The budget is checked once per comment, as the single call does; once it is spent the
         // rest are told so rather than half done.
-        if out_of_budget || !app.moderate_limiter.hit(&app.db, t.current.0.id).await {
+        if out_of_budget || !app.limiters.moderate.hit(&app.db, t.current.0.id).await {
             out_of_budget = true;
             results.push(skip("failed", "rate_limited"));
             continue;

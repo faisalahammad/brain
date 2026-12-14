@@ -6,8 +6,9 @@
 //! the consent page picks the team and whether it can only read. Codes live 10 minutes, are stored
 //! as a hash and used once, and only `S256` challenges are taken. A pasted token works as before.
 use crate::database::{ConnectionTrait, DbBackend, Statement};
+use crate::http::extract::State;
 use axum::{
-    extract::{rejection::FormRejection, rejection::JsonRejection, Path, Query, State},
+    extract::{rejection::FormRejection, rejection::JsonRejection, Path, Query},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Form, Json,
@@ -18,7 +19,6 @@ use serde_json::{json, Value};
 use socialreins_core::{team, token};
 use uuid::Uuid;
 
-use crate::bridge::{Old, OldBody};
 use crate::http::requests::mcp_oauth::{ClientQuery, Decision, Registration, TokenForm};
 use crate::services::rate_limit::ClientIp;
 use crate::{
@@ -58,7 +58,7 @@ pub fn resource_metadata_url(brain_url: &str) -> String {
 }
 
 fn resource_of(app: &AppState) -> String {
-    format!("{}/mcp", app.brain_url)
+    format!("{}/mcp", app.site.brain_url)
 }
 
 /// An OAuth error (RFC 6749 section 5.2): `{"error": code, "error_description": text}`.
@@ -77,24 +77,24 @@ fn refuse(status: StatusCode, code: &str) -> Response {
 }
 
 /// Protected resource metadata (RFC 9728).
-pub async fn resource(Old(State(app)): Old<State<AppState>>) -> Json<Value> {
+pub async fn resource(State(app): State<AppState>) -> Json<Value> {
     Json(json!({
         "resource": resource_of(&app),
-        "authorization_servers": [app.brain_url],
+        "authorization_servers": [app.site.brain_url],
         "scopes_supported": SCOPES,
         "bearer_methods_supported": ["header"],
         "resource_name": "SocialReins",
-        "resource_documentation": format!("{}/docs/cloud/ai", app.web_url),
+        "resource_documentation": format!("{}/docs/cloud/ai", app.site.web_url),
     }))
 }
 
 /// Authorization server metadata (RFC 8414). The consent page is the web app's.
-pub async fn server(Old(State(app)): Old<State<AppState>>) -> Json<Value> {
+pub async fn server(State(app): State<AppState>) -> Json<Value> {
     Json(json!({
-        "issuer": app.brain_url,
-        "authorization_endpoint": format!("{}/oauth/authorize", app.web_url),
-        "token_endpoint": format!("{}/oauth/token", app.brain_url),
-        "registration_endpoint": format!("{}/oauth/register", app.brain_url),
+        "issuer": app.site.brain_url,
+        "authorization_endpoint": format!("{}/oauth/authorize", app.site.web_url),
+        "token_endpoint": format!("{}/oauth/token", app.site.brain_url),
+        "registration_endpoint": format!("{}/oauth/register", app.site.brain_url),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code"],
         "code_challenge_methods_supported": ["S256"],
@@ -125,11 +125,11 @@ pub fn redirect_ok(uri: &str) -> bool {
 
 /// Dynamic client registration (RFC 7591), public clients only. 20 a minute per network.
 pub async fn register(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
-    OldBody(body): OldBody<Result<Json<Registration>, JsonRejection>>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    body: Result<Json<Registration>, JsonRejection>,
 ) -> Response {
-    if !app.mcp_oauth_limiter.allow(&app.db, ip).await {
+    if !app.limiters.mcp_oauth.allow(&app.db, ip).await {
         return oauth_error(
             StatusCode::TOO_MANY_REQUESTS,
             "temporarily_unavailable",
@@ -233,7 +233,7 @@ async fn find_client(
 /// What the consent page shows: the client's name, after checking the redirect URI is one it
 /// registered. `404 not_found`, `422 invalid_redirect_uri`.
 pub async fn client(
-    Old(State(app)): Old<State<AppState>>,
+    State(app): State<AppState>,
     Path(id): Path<Uuid>,
     Query(q): Query<ClientQuery>,
 ) -> Response {
@@ -263,10 +263,10 @@ fn pkce_ok(c: &str) -> bool {
 /// not_found` (no such client); `422 invalid_redirect_uri`, `invalid_code_challenge`,
 /// `invalid_resource`, `invalid_state`.
 pub async fn authorize(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    OldBody(Body(d)): OldBody<Body<Decision>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    Body(d): Body<Decision>,
 ) -> Response {
     let client = match find_client(&app.db, d.client_id).await {
         Ok(Some(c)) => c,
@@ -290,7 +290,7 @@ pub async fn authorize(
         if let Some(s) = &d.state {
             q.append_pair("state", s);
         }
-        q.append_pair("iss", &app.brain_url);
+        q.append_pair("iss", &app.site.brain_url);
     };
     if !d.allow {
         back(&mut to, &[("error", "access_denied")]);
@@ -311,7 +311,7 @@ pub async fn authorize(
     let resource = resource_of(&app);
     if d.resource
         .as_deref()
-        .is_some_and(|r| r.trim_end_matches('/') != resource && r != app.brain_url)
+        .is_some_and(|r| r.trim_end_matches('/') != resource && r != app.site.brain_url)
     {
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, "invalid_resource");
     }
@@ -346,11 +346,11 @@ pub async fn authorize(
 /// The token endpoint: an `authorization_code` grant with its PKCE verifier becomes an API token
 /// of the team the person picked, named `<client> (MCP)`, read-only when they chose so.
 pub async fn exchange(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
-    OldBody(form): OldBody<Result<Form<TokenForm>, FormRejection>>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    form: Result<Form<TokenForm>, FormRejection>,
 ) -> Response {
-    if !app.mcp_oauth_limiter.allow(&app.db, ip).await {
+    if !app.limiters.mcp_oauth.allow(&app.db, ip).await {
         return oauth_error(
             StatusCode::TOO_MANY_REQUESTS,
             "temporarily_unavailable",

@@ -6,7 +6,7 @@
 //! sealed for 15 minutes and the browser lands on `?pick=meta`; `/v1/connections/meta/pick`
 //! then lists the choices (ids, names and pictures, never tokens), saves the picked ones, or
 //! drops the pick. Else it lands on `?connected=meta`.
-use crate::bridge::{Old, OldBody};
+use crate::http::extract::State;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -14,7 +14,7 @@ use std::{
 
 use crate::database::{ConnectionTrait, DbBackend, DbErr, Statement};
 use axum::{
-    extract::{Query, State},
+    extract::Query,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -44,13 +44,10 @@ fn reply(status: StatusCode, code: &str) -> Response {
 }
 
 /// `GET /connections/meta/redirect`: owners and admins of the current team only.
-pub async fn start(
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<Result<InTeam, Reply>>,
-) -> Response {
-    let how = (PROVIDER, app.meta.configured());
+pub async fn start(State(app): State<AppState>, t: Result<InTeam, Reply>) -> Response {
+    let how = (PROVIDER, app.connectors.meta.configured());
     oauth::start(&app, t, how, |uri, state| {
-        app.meta.authorize_url(uri, state)
+        app.connectors.meta.authorize_url(uri, state)
     })
     .await
 }
@@ -122,7 +119,7 @@ pub async fn unsubscribe(app: &AppState, gone: &SocialAccount) {
         Ok(_) => return,
         Err(e) => return tracing::warn!(error = %e, "meta page use check failed"),
     }
-    let call = app.meta.unsubscribe_page(page, &token);
+    let call = app.connectors.meta.unsubscribe_page(page, &token);
     match tokio::time::timeout(SUBSCRIBE_WAIT, call).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::warn!(page, error = ?e, "meta webhook unsubscribe failed"),
@@ -143,11 +140,11 @@ async fn subscribe_pages<'a>(
     let mut seen = HashSet::new();
     let mut calls = JoinSet::new();
     for page in pages.into_iter().filter(|p| seen.insert(p.id.clone())) {
-        let (meta, page, slots) = (app.meta.clone(), page.clone(), slots.clone());
-        calls.spawn(async move {
+        let (meta, page, slots) = (app.connectors.meta.clone(), page.clone(), slots.clone());
+        calls.spawn(crate::http::task::keep(async move {
             let _slot = slots.acquire().await;
             (page.id.clone(), subscribe(&meta, &page).await)
-        });
+        }));
     }
     let mut failed = HashMap::new();
     while let Some(done) = calls.join_next().await {
@@ -275,11 +272,11 @@ async fn refresh_and_hold(
 /// `GET /connect/meta/callback`: Meta sends the browser here with `code` and `state`, or with
 /// `error` when the user said no.
 pub async fn callback(
-    Old(State(app)): Old<State<AppState>>,
+    State(app): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<Callback>,
 ) -> Response {
-    let how = (PROVIDER, app.meta.configured());
+    let how = (PROVIDER, app.connectors.meta.configured());
     let (team_id, user_id, code) = match oauth::finish(&app, &headers, q, how).await {
         Ok(found) => found,
         Err(landing) => return *landing,
@@ -288,8 +285,8 @@ pub async fn callback(
     let fail = |code| land(&[("connect_error", code), ("provider", PROVIDER)]);
     let fetched = async {
         let uri = oauth::redirect_uri(&app, PROVIDER);
-        let token = app.meta.exchange(&code, &uri).await?;
-        app.meta.pages(&token).await
+        let token = app.connectors.meta.exchange(&code, &uri).await?;
+        app.connectors.meta.pages(&token).await
     };
     let pages = match fetched.await {
         Ok(pages) => pages,
@@ -347,7 +344,7 @@ async fn drop_pick(app: &AppState, t: &InTeam) -> Result<(), DbErr> {
 #[utoipa::path(get, path = "/connections/meta/pick", tag = "connections",
     responses((status = 200, body = Choices), (status = 401, body = Error),
         (status = 403, body = Error), (status = 404, body = Error)))]
-pub async fn choices(Old(State(app)): Old<State<AppState>>, Old(t): Old<InTeam>) -> Response {
+pub async fn choices(State(app): State<AppState>, t: InTeam) -> Response {
     if !t.role.manages() {
         return reply(StatusCode::FORBIDDEN, "forbidden");
     }
@@ -395,10 +392,10 @@ pub async fn choices(Old(State(app)): Old<State<AppState>>, Old(t): Old<InTeam>)
     responses((status = 201, body = [Connection]), (status = 401, body = Error),
         (status = 403, body = Error), (status = 404, body = Error), (status = 422, body = Error)))]
 pub async fn pick(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    OldBody(Body(body)): OldBody<Body<Picked>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    Body(body): Body<Picked>,
 ) -> Response {
     if !t.role.manages() {
         return reply(StatusCode::FORBIDDEN, "forbidden");
@@ -452,11 +449,7 @@ pub async fn pick(
 /// Drops the caller's pick, so its Page tokens are gone. Owners and admins; `204` either way.
 #[utoipa::path(delete, path = "/connections/meta/pick", tag = "connections",
     responses((status = 204), (status = 401, body = Error), (status = 403, body = Error)))]
-pub async fn cancel(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-) -> Response {
+pub async fn cancel(_: FromWeb, State(app): State<AppState>, t: InTeam) -> Response {
     if !t.role.manages() {
         return reply(StatusCode::FORBIDDEN, "forbidden");
     }

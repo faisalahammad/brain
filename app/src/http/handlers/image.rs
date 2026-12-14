@@ -12,7 +12,7 @@ use axum::{
 };
 use laravel::prelude::*;
 
-use crate::{bridge::Old, http::reply::error, http::resources::waitlist::Error, state::AppState};
+use crate::{http::reply::error, http::resources::waitlist::Error, state::AppState};
 
 use crate::services::media::ImageFail;
 
@@ -55,13 +55,13 @@ fn refuse(fail: ImageFail) -> Response {
         (status = 504, body = Error)))]
 pub async fn image(
     app: Inject<AppState>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    ClientIp(ip): ClientIp,
     Query(q): Query<ImageQuery>,
 ) -> Response {
     if q.url.chars().count() > MAX_URL_CHARS {
         return reply(StatusCode::BAD_REQUEST, "invalid_url");
     }
-    if !app.image_limiter.allow(&app.db, ip).await {
+    if !app.limiters.image.allow(&app.db, ip).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     match app.media.public_image(&q.url).await {

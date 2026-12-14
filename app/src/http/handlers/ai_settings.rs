@@ -7,10 +7,9 @@
 //! `ai_reply_publicly` on every account, 10 minute cool-down, run after the team's other
 //! automations and, unless `skip_handled` is off, never on a comment one of them handled).
 //! Every AI call of a team is paid and gated in one place, `automations::ai_pay`.
-use crate::bridge::{Old, OldBody};
 use crate::database::{ConnectionTrait, DbBackend, DbErr, Statement, TransactionTrait};
+use crate::http::extract::State;
 use axum::{
-    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -167,7 +166,7 @@ pub struct Features {
 
 async fn answer(app: &AppState, t: &InTeam) -> Result<AiSettings, DbErr> {
     let r = row_of(&app.db, t.team.id).await?;
-    let usage = if r.source == "ours" && !app.billing_enabled {
+    let usage = if r.source == "ours" && !app.site.billing_enabled {
         let now = Utc::now();
         let bucket = rules::ai_cap_bucket(t.team.id);
         let used = crate::services::rate_limit::count_since(
@@ -220,7 +219,7 @@ async fn answer(app: &AppState, t: &InTeam) -> Result<AiSettings, DbErr> {
             },
         },
         ours_available: app.ai.key().is_some(),
-        metered: app.billing_enabled,
+        metered: app.site.billing_enabled,
         usage,
         key,
         auto_automation,
@@ -231,7 +230,7 @@ async fn answer(app: &AppState, t: &InTeam) -> Result<AiSettings, DbErr> {
 /// suggestions); only owners and admins see the key.
 #[utoipa::path(get, path = "/team/ai", tag = "billing",
     responses((status = 200, body = AiSettings), (status = 401, body = Error)))]
-pub async fn show(Old(State(app)): Old<State<AppState>>, Old(t): Old<InTeam>) -> Response {
+pub async fn show(State(app): State<AppState>, t: InTeam) -> Response {
     match answer(&app, &t).await {
         Ok(s) => Json(s).into_response(),
         Err(e) => internal(e, "ai settings read"),
@@ -247,10 +246,10 @@ pub async fn show(Old(State(app)): Old<State<AppState>>, Old(t): Old<InTeam>) ->
     responses((status = 200, body = AiSettings), (status = 401, body = Error),
         (status = 402, body = Error), (status = 403, body = Error), (status = 422, body = Error)))]
 pub async fn update(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    OldBody(Body(input)): OldBody<Body<AiSettingsInput>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    Body(input): Body<AiSettingsInput>,
 ) -> Response {
     if !t.role.manages() {
         return reply(StatusCode::FORBIDDEN, "forbidden");
@@ -551,11 +550,11 @@ async fn dm_refusal(
         (status = 409, body = SetupNeeded), (status = 422, body = Error),
         (status = 429, body = Error), (status = 502, body = Error)))]
 pub async fn suggest(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    Old(ItemId(id)): Old<ItemId>,
-    OldBody(Body(input)): OldBody<Body<SuggestInput>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    ItemId(id): ItemId,
+    Body(input): Body<SuggestInput>,
 ) -> Response {
     let unprocessable = |code: &str| reply(StatusCode::UNPROCESSABLE_ENTITY, code);
     if input.previous.len() > 10 || input.previous.iter().any(|p| p.chars().count() > 2000) {
@@ -597,7 +596,7 @@ pub async fn suggest(
         Ok(Gate::SetupNeeded { level, set }) => return reply_setup::setup_needed(level, set),
         Err(e) => return internal(e, "reply setup read"),
     };
-    if !app.live_limiter.hit(&app.db, t.current.0.id).await {
+    if !app.limiters.live.hit(&app.db, t.current.0.id).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     // A DM has to be one a reply could go to: the same reasons a person's reply gives.
@@ -980,11 +979,7 @@ pub async fn learn_sent(db: &impl ConnectionTrait, item: &InboxItem, text: &str)
     responses((status = 200, body = Voice), (status = 401, body = Error),
         (status = 402, body = Error), (status = 403, body = Error), (status = 422, body = Error),
         (status = 429, body = Error), (status = 502, body = Error)))]
-pub async fn write_voice(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-) -> Response {
+pub async fn write_voice(_: FromWeb, State(app): State<AppState>, t: InTeam) -> Response {
     if !t.role.manages() {
         return reply(StatusCode::FORBIDDEN, "forbidden");
     }
@@ -993,7 +988,7 @@ pub async fn write_voice(
         Ok(_) => {}
         Err(e) => return internal(e, "ai settings read"),
     }
-    if !app.live_limiter.hit(&app.db, t.current.0.id).await {
+    if !app.limiters.live.hit(&app.db, t.current.0.id).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let rows = app

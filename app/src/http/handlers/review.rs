@@ -11,14 +11,13 @@
 //! A client's answer is advice, not the team's approval (`posts.approval` is untouched): a member
 //! can make a link, so letting it approve would let a member release a post their team holds back
 //! for an owner or admin.
-use crate::bridge::{Old, OldBody};
 use std::collections::HashMap;
 
 use crate::database::{
     ConnectionTrait, DbBackend, DbErr, QueryResult, Statement, TransactionTrait,
 };
 use axum::{
-    extract::{Path, State},
+    extract::Path,
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -27,6 +26,7 @@ use chrono::{DateTime, Duration, FixedOffset, Utc};
 use socialreins_core::token;
 use uuid::Uuid;
 
+use crate::http::extract::State;
 use crate::http::handlers::api_tokens::{refuses_set_token, Actor};
 use crate::http::handlers::auth::{internal, Body};
 use crate::http::handlers::idempotency::IDEMPOTENCY;
@@ -179,9 +179,9 @@ pub(crate) async fn reviews_of(
     responses((status = 201, body = NewReviewLink), (status = 401, body = Error),
         (status = 403, body = Error), (status = 422, body = Error), (status = 429, body = Error)))]
 pub async fn create(
-    Old(State(app)): Old<State<AppState>>,
-    Old(a): Old<Actor>,
-    OldBody(Body(input)): OldBody<Body<NewLinkInput>>,
+    State(app): State<AppState>,
+    a: Actor,
+    Body(input): Body<NewLinkInput>,
 ) -> Response {
     if let Some(res) = refuses_set_token(&a) {
         return res;
@@ -191,7 +191,7 @@ pub async fn create(
         Err(invalid) => return invalid.into_response(),
     };
     let (name, days, ids) = (link.name, link.days, link.post_ids);
-    if !app.review_make_limiter.hit(&app.db, a.key()).await {
+    if !app.limiters.review_make.hit(&app.db, a.key()).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let team = a.team.id;
@@ -277,7 +277,7 @@ pub async fn create(
     security(("session" = []), ("api_token" = [])),
     responses((status = 200, body = Vec<ReviewLink>), (status = 401, body = Error),
         (status = 403, body = Error)))]
-pub async fn index(Old(State(app)): Old<State<AppState>>, Old(a): Old<Actor>) -> Response {
+pub async fn index(State(app): State<AppState>, a: Actor) -> Response {
     if let Some(res) = refuses_set_token(&a) {
         return res;
     }
@@ -293,11 +293,7 @@ pub async fn index(Old(State(app)): Old<State<AppState>>, Old(a): Old<Actor>) ->
     security(("session" = []), ("api_token" = [])), params(("id" = Uuid, Path)),
     responses((status = 200, body = ReviewLinkDetail), (status = 401, body = Error),
         (status = 403, body = Error), (status = 404, body = Error)))]
-pub async fn show(
-    Old(State(app)): Old<State<AppState>>,
-    Old(a): Old<Actor>,
-    Path(id): Path<Uuid>,
-) -> Response {
+pub async fn show(State(app): State<AppState>, a: Actor, Path(id): Path<Uuid>) -> Response {
     if let Some(res) = refuses_set_token(&a) {
         return res;
     }
@@ -350,11 +346,7 @@ pub async fn show(
         ("Idempotency-Key" = Option<String>, Header, description = IDEMPOTENCY)),
     responses((status = 204), (status = 401, body = Error), (status = 403, body = Error),
         (status = 404, body = Error)))]
-pub async fn revoke(
-    Old(State(app)): Old<State<AppState>>,
-    Old(a): Old<Actor>,
-    Path(id): Path<Uuid>,
-) -> Response {
+pub async fn revoke(State(app): State<AppState>, a: Actor, Path(id): Path<Uuid>) -> Response {
     if let Some(res) = refuses_set_token(&a) {
         return res;
     }
@@ -418,18 +410,18 @@ async fn open_link(
             headers(("Cache-Control" = String, description = "`no-store`"))),
         (status = 404, body = Error), (status = 429, body = Error)))]
 pub async fn public(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
     Path(secret): Path<String>,
 ) -> Response {
-    if !app.review_read_limiter.allow(&app.db, ip).await {
+    if !app.limiters.review_read.allow(&app.db, ip).await {
         return private(reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
     }
     let found = async {
         let Some((link, name, expires_at)) = open_link(&app.db, &secret).await? else {
             return Ok(Err(StatusCode::NOT_FOUND));
         };
-        if !app.review_link_read_limiter.hit(&app.db, link).await {
+        if !app.limiters.review_link_read.hit(&app.db, link).await {
             return Ok(Err(StatusCode::TOO_MANY_REQUESTS));
         }
         let sql = format!(
@@ -522,10 +514,10 @@ pub async fn public(
     responses((status = 200, body = Decided), (status = 404, body = Error),
         (status = 409, body = Error), (status = 422, body = Error), (status = 429, body = Error)))]
 pub async fn decide(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
     Path((secret, item)): Path<(String, Uuid)>,
-    OldBody(Body(input)): OldBody<Body<DecisionInput>>,
+    Body(input): Body<DecisionInput>,
 ) -> Response {
     private(decide_in(&app, ip, &secret, item, input).await)
 }
@@ -537,7 +529,7 @@ async fn decide_in(
     item: Uuid,
     input: DecisionInput,
 ) -> Response {
-    if !app.review_decide_limiter.allow(&app.db, ip).await {
+    if !app.limiters.review_decide.allow(&app.db, ip).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let link = match open_link(&app.db, secret).await {
@@ -545,7 +537,7 @@ async fn decide_in(
         Ok(None) => return reply(StatusCode::NOT_FOUND, "not_found"),
         Err(e) => return internal(e, "review decide"),
     };
-    if !app.review_link_decide_limiter.hit(&app.db, link).await {
+    if !app.limiters.review_link_decide.hit(&app.db, link).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let comment = match input.validated() {

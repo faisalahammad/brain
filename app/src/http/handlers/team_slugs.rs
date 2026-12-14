@@ -4,10 +4,10 @@
 //! Every slug a team gives up goes into `team_slug_history`: for one window of
 //! `team::SLUG_WINDOW_DAYS` (400 days) no other team may take it, and its old links are
 //! redirected for the same window, so an old link never opens another team's address.
-use crate::bridge::{Old, OldBody};
 use crate::database::{ConnectionTrait, DbBackend, DbErr, Statement};
+use crate::http::extract::State;
 use axum::{
-    extract::{rejection::QueryRejection, Path, Query, State},
+    extract::{rejection::QueryRejection, Path, Query},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -78,10 +78,10 @@ pub(crate) async fn taken(slug: &str, team: Option<Uuid>) -> laravel::Result<boo
         (status = 403, body = Error), (status = 409, body = Error),
         (status = 422, body = Error), (status = 429, body = Error)))]
 pub async fn change(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    OldBody(Body(body)): OldBody<Body<SlugChange>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    Body(body): Body<SlugChange>,
 ) -> Response {
     if t.role != Role::Owner {
         return reply(StatusCode::FORBIDDEN, "forbidden");
@@ -152,14 +152,14 @@ pub async fn change(
     responses((status = 200, body = SlugCheck), (status = 401, body = Error),
         (status = 404, body = Error), (status = 422, body = Error), (status = 429, body = Error)))]
 pub async fn check(
-    Old(State(app)): Old<State<AppState>>,
-    Old(CurrentUser(user, _)): Old<CurrentUser>,
-    Old(q): Old<Result<Query<CheckQuery>, QueryRejection>>,
+    State(app): State<AppState>,
+    CurrentUser(user, _): CurrentUser,
+    q: Result<Query<CheckQuery>, QueryRejection>,
 ) -> Response {
     let Ok(Query(q)) = q else {
         return reply(StatusCode::UNPROCESSABLE_ENTITY, "invalid_query");
     };
-    if !app.slug_check_limiter.hit(&app.db, user.id).await {
+    if !app.limiters.slug_check.hit(&app.db, user.id).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let shown = q.slug.trim().to_ascii_lowercase();
@@ -213,11 +213,11 @@ pub async fn check(
             headers(("Cache-Control" = String, description = "`public, max-age=60`"))),
         (status = 404, body = Error), (status = 429, body = Error)))]
 pub async fn address(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
     Path(slug): Path<String>,
 ) -> Response {
-    if !app.slug_lookup_limiter.allow(&app.db, ip).await {
+    if !app.limiters.slug_lookup.allow(&app.db, ip).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let slug = slug.to_ascii_lowercase();

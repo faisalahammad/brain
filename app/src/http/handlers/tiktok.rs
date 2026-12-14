@@ -5,10 +5,10 @@
 //! default set. The refresh token is kept sealed in `meta`; `fresh_token` renews the access
 //! token under a lock on the account row whenever a call is about to be made with one near its
 //! end, and saves the refresh token TikTok sends back with it in the same transaction.
-use crate::bridge::Old;
 use crate::database::{ConnectionTrait, DbBackend, DbErr, Statement, TransactionTrait};
+use crate::http::extract::State;
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -36,13 +36,10 @@ const PROVIDER: &str = "tiktok";
 const RENEW_WITHIN: Duration = Duration::minutes(10);
 
 /// `GET /connections/tiktok/redirect`: owners and admins of the current team only.
-pub async fn start(
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<Result<InTeam, Reply>>,
-) -> Response {
-    let how = (PROVIDER, app.tiktok.configured());
+pub async fn start(State(app): State<AppState>, t: Result<InTeam, Reply>) -> Response {
+    let how = (PROVIDER, app.connectors.tiktok.configured());
     oauth::start(&app, t, how, |uri, state| {
-        app.tiktok.authorize_url(uri, state)
+        app.connectors.tiktok.authorize_url(uri, state)
     })
     .await
 }
@@ -99,7 +96,7 @@ pub async fn fresh_token(app: &AppState, account: &SocialAccount) -> Result<Stri
     else {
         return Err(PostError::Reconnect);
     };
-    let token = app.tiktok.refresh(&refresh).await?;
+    let token = app.connectors.tiktok.refresh(&refresh).await?;
     let next = token.refresh_token.clone().unwrap_or(refresh);
     txn.execute_raw(stmt(
         "UPDATE social_accounts SET access_token = $2, \
@@ -122,6 +119,7 @@ pub async fn fresh_token(app: &AppState, account: &SocialAccount) -> Result<Stri
 /// What the callback needs of TikTok: the tokens and the account, or the error code to land with.
 async fn fetch(app: &AppState, code: &str) -> Result<(Token, String, Profile), &'static str> {
     let exchanged = app
+        .connectors
         .tiktok
         .exchange(code, &oauth::redirect_uri(app, PROVIDER))
         .await;
@@ -143,7 +141,7 @@ async fn fetch(app: &AppState, code: &str) -> Result<(Token, String, Profile), &
         tracing::warn!("tiktok sent no refresh token");
         return Err("tiktok_failed");
     };
-    match app.tiktok.profile(&token.access_token).await {
+    match app.connectors.tiktok.profile(&token.access_token).await {
         Ok(me) => Ok((token, refresh, me)),
         Err(e) => {
             log(&e, "profile");
@@ -164,11 +162,11 @@ fn log(e: &PostError, step: &str) {
 /// `GET /connect/tiktok/callback`: TikTok sends the browser here with `code` and `state`, or
 /// with `error` when the user said no.
 pub async fn callback(
-    Old(State(app)): Old<State<AppState>>,
+    State(app): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<Callback>,
 ) -> Response {
-    let how = (PROVIDER, app.tiktok.configured());
+    let how = (PROVIDER, app.connectors.tiktok.configured());
     let (team_id, user_id, code) = match oauth::finish(&app, &headers, q, how).await {
         Ok(found) => found,
         Err(landing) => return *landing,
@@ -257,18 +255,14 @@ pub async fn callback(
     security(("session" = []), ("api_token" = [])), params(("id" = Uuid, Path)),
     responses((status = 200, body = Creator), (status = 401, body = Error),
         (status = 404, body = Error), (status = 409, body = Error), (status = 502, body = Error)))]
-pub async fn creator(
-    Old(State(app)): Old<State<AppState>>,
-    Old(a): Old<Actor>,
-    Path(id): Path<Uuid>,
-) -> Response {
+pub async fn creator(State(app): State<AppState>, a: Actor, Path(id): Path<Uuid>) -> Response {
     let account = match SocialAccount::of_team(a.team.id, id, PROVIDER, a.set_id()).await {
         Ok(Some(account)) => account,
         Ok(None) => return error(StatusCode::NOT_FOUND, "not_found").into_response(),
         Err(e) => return internal(e, "tiktok account read"),
     };
     let found = match fresh_token(&app, &account).await {
-        Ok(token) => app.tiktok.creator_info(&token).await,
+        Ok(token) => app.connectors.tiktok.creator_info(&token).await,
         Err(e) => Err(e),
     };
     match found {

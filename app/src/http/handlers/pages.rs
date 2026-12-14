@@ -3,12 +3,12 @@
 //! of a group share one page (`post_pages.subject`). `GET /public/pages/{code}` serves it to
 //! anyone once a post of it is `published`, and never shows ids, errors, first comments or
 //! unpublished versions.
-use crate::bridge::{Old, OldBody};
+use crate::http::extract::State;
 use std::collections::HashMap;
 
 use crate::database::{ConnectionTrait, DbBackend, DbErr, Statement};
 use axum::{
-    extract::{Path, State},
+    extract::Path,
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -130,7 +130,7 @@ pub async fn address(
         if !on || published(team_id, subject).await?.is_empty() {
             return Ok(None);
         }
-        let base = app.web_url.trim_end_matches('/');
+        let base = app.site.web_url.trim_end_matches('/');
         Ok(Some(format!("{base}/p/{}", page.code)))
     })
     .await
@@ -150,11 +150,7 @@ fn answer(found: Result<Option<Page>, DbErr>, what: &str) -> Response {
     security(("session" = []), ("api_token" = [])), params(("id" = String, Path, description = ID_PARAM)),
     responses((status = 200, body = Page), (status = 401, body = Error),
         (status = 404, body = Error)))]
-pub async fn show(
-    Old(State(app)): Old<State<AppState>>,
-    Old(a): Old<Actor>,
-    Old(PostId(id)): Old<PostId>,
-) -> Response {
+pub async fn show(State(app): State<AppState>, a: Actor, PostId(id): PostId) -> Response {
     let found = async {
         let Some(post) = posts_api::find(&app.db, &a, id).await? else {
             return Ok(None);
@@ -180,10 +176,10 @@ pub async fn show(
         (status = 403, body = Error), (status = 404, body = Error),
         (status = 422, body = Error)))]
 pub async fn save(
-    Old(State(app)): Old<State<AppState>>,
-    Old(a): Old<Actor>,
-    Old(PostId(id)): Old<PostId>,
-    OldBody(Body(input)): OldBody<Body<PageInput>>,
+    State(app): State<AppState>,
+    a: Actor,
+    PostId(id): PostId,
+    Body(input): Body<PageInput>,
 ) -> Response {
     let post = match posts_api::find(&app.db, &a, id).await {
         Ok(Some(post)) => post,
@@ -230,11 +226,11 @@ pub async fn save(
             headers(("Cache-Control" = String, description = "`public, max-age=60`"))),
         (status = 404, body = Error), (status = 429, body = Error)))]
 pub async fn public(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
     Path(code): Path<String>,
 ) -> Response {
-    if !app.page_limiter.allow(&app.db, ip).await {
+    if !app.limiters.page.allow(&app.db, ip).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let found = async {
@@ -333,13 +329,13 @@ pub(crate) fn checked_report(body: &NewReport) -> Result<(String, Option<String>
         (status = 422, body = Error), (status = 429, body = Error), (status = 500, body = Error),
         (status = 503, body = Error)))]
 pub async fn report(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
     Path(code): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
     use axum::extract::FromRequest;
-    if !app.contact_limiter.allow(&app.db, ip).await {
+    if !app.limiters.contact.allow(&app.db, ip).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let body = match Json::<NewReport>::from_request(request, &()).await {
@@ -351,7 +347,7 @@ pub async fn report(
         Err(code) => return reply(StatusCode::UNPROCESSABLE_ENTITY, code),
     };
     if let Err(r) = crate::services::turnstile::check(
-        app.turnstile.as_ref(),
+        app.site.turnstile.as_ref(),
         body.turnstile_token.as_deref(),
         ip,
     )
@@ -404,14 +400,14 @@ pub async fn report(
             false
         }
     };
-    if let (true, Some(to)) = (mailed, app.contact_to.clone()) {
+    if let (true, Some(to)) = (mailed, app.site.contact_to.clone()) {
         let text = format!(
             "Page: {}/p/{code}\nTeam: {}\nReason: {}\nFrom: {}\n\n{message}\n\nTake it down in the admin console: {}/admin/reports\n",
-            app.web_url,
+            app.site.web_url,
             team::inert(&team.name),
             body.reason,
             contact.as_deref().unwrap_or("not given"),
-            app.web_url,
+            app.site.web_url,
         );
         let subject = format!("Page report ({}): {code}", body.reason);
         let sent = app

@@ -10,7 +10,7 @@ use crate::services::publish;
 
 use crate::jobs::reply_jobs;
 
-use crate::console::scheduler;
+use crate::console::kernel;
 use tracing_subscriber::{
     filter::LevelFilter, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer,
 };
@@ -76,7 +76,7 @@ where
     let mut state = AppState::new(db, &config);
     // The apps saved in the admin console replace the environment's, so a connect works from the
     // first request. A failed read leaves the environment's in force; the scheduler tries again.
-    if let Err(e) = state.provider_apps.load(&state.db).await {
+    if let Err(e) = state.connectors.provider_apps.load(&state.db).await {
         tracing::warn!(error = %e, "saved social apps not read at start");
     }
     if let Err(e) = state.settings.load(&state.db).await {
@@ -90,7 +90,7 @@ where
     if let Err(e) = state.admins.load(&state.db).await {
         tracing::warn!(error = %e, "saved admins not read at start");
     }
-    scheduler::spawn(state.clone());
+    kernel::run(state.clone());
     let app = make(state, config.clone()).await?;
     let listener = listen(config.port).await?;
     let ip_source = if config.trust_proxy {

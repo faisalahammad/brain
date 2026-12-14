@@ -6,10 +6,10 @@
 //! `POST /public/newsletter/unsubscribe` takes the token of a newsletter's unsubscribe links
 //! (`crate::services::newsletters`) and sets `unsubscribed_at`, which keeps the address out of every send
 //! until the person signs up again and confirms.
-use crate::bridge::Old;
 use crate::database::{ConnectionTrait, DbBackend, Statement};
+use crate::http::extract::State;
 use axum::{
-    extract::{rejection::QueryRejection, FromRequest, Path, Query, Request, State},
+    extract::{rejection::QueryRejection, FromRequest, Path, Query, Request},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -56,13 +56,13 @@ fn reply(status: StatusCode, code: &str) -> Response {
         (status = 404, body = Error), (status = 413, body = Error), (status = 415, body = Error),
         (status = 422, body = Error), (status = 429, body = Error), (status = 500, body = Error)))]
 pub async fn subscribe(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
     Path(code): Path<String>,
     request: Request,
 ) -> Response {
     // Counted before the body is read, so malformed requests use up the limit too.
-    if !app.waitlist_limiter.allow(&app.db, ip).await {
+    if !app.limiters.waitlist.allow(&app.db, ip).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let body = match Json::<Subscribe>::from_request(request, &()).await {
@@ -73,7 +73,8 @@ pub async fn subscribe(
         return reply(StatusCode::UNPROCESSABLE_ENTITY, "invalid_email");
     };
     let token = body.turnstile_token.as_deref();
-    if let Err(r) = crate::services::turnstile::check(app.turnstile.as_ref(), token, ip).await {
+    if let Err(r) = crate::services::turnstile::check(app.site.turnstile.as_ref(), token, ip).await
+    {
         return r.into_response();
     }
     let team = match pages::live(code.clone()).await {
@@ -175,7 +176,7 @@ async fn reserve(
 /// next sign-up of this email may try again; logs carry no email or token. The mail names no
 /// team: the name is the team's own text, and this is our sender.
 async fn send_confirmation(app: &AppState, reserved: &[i64], address: &str, secret: &str) {
-    let url = format!("{}/newsletter/verify?token={secret}", app.web_url);
+    let url = format!("{}/newsletter/verify?token={secret}", app.site.web_url);
     let text = format!(
         "Confirm that you want to get a newsletter from a page on SocialReins:\n{url}\n\n\
          If you did not sign up, ignore this email.\n"
@@ -186,7 +187,7 @@ async fn send_confirmation(app: &AppState, reserved: &[i64], address: &str, secr
             address,
             "Confirm your newsletter subscription",
             text,
-            &app.web_url,
+            &app.site.web_url,
         )
         .await
     {
@@ -216,11 +217,11 @@ async fn unclaim(app: &AppState, secret: &str) {
         (status = 413, body = Error), (status = 415, body = Error), (status = 422, body = Error),
         (status = 429, body = Error), (status = 500, body = Error)))]
 pub async fn verify(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
     request: Request,
 ) -> Response {
-    if !app.waitlist_limiter.allow(&app.db, ip).await {
+    if !app.limiters.waitlist.allow(&app.db, ip).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let secret = match Json::<VerifyBody>::from_request(request, &()).await {
@@ -265,12 +266,12 @@ pub async fn verify(
         (status = 413, body = Error), (status = 415, body = Error), (status = 422, body = Error),
         (status = 429, body = Error), (status = 500, body = Error)))]
 pub async fn unsubscribe(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
-    Old(query): Old<Result<Query<UnsubscribeQuery>, QueryRejection>>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    query: Result<Query<UnsubscribeQuery>, QueryRejection>,
     request: Request,
 ) -> Response {
-    if !app.unsubscribe_limiter.allow(&app.db, ip).await {
+    if !app.limiters.unsubscribe.allow(&app.db, ip).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let secret = match query.ok().and_then(|q| q.0.token) {
@@ -296,7 +297,7 @@ pub async fn unsubscribe(
 #[utoipa::path(get, path = "/subscribers", tag = "teams",
     responses((status = 200, body = Subscribers), (status = 401, body = Error),
         (status = 403, body = Error)))]
-pub async fn list(Old(t): Old<InTeam>) -> Response {
+pub async fn list(t: InTeam) -> Response {
     if !t.role.manages() {
         return reply(StatusCode::FORBIDDEN, "forbidden");
     }
@@ -338,7 +339,7 @@ pub async fn list(Old(t): Old<InTeam>) -> Response {
     params(("id" = Uuid, Path)),
     responses((status = 204), (status = 401, body = Error), (status = 403, body = Error),
         (status = 404, body = Error)))]
-pub async fn remove(Old(_): Old<FromWeb>, Old(t): Old<InTeam>, Path(id): Path<Uuid>) -> Response {
+pub async fn remove(_: FromWeb, t: InTeam, Path(id): Path<Uuid>) -> Response {
     if !t.role.manages() {
         return reply(StatusCode::FORBIDDEN, "forbidden");
     }

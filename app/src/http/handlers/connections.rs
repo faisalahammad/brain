@@ -3,12 +3,12 @@
 //! every response. Every account stays in the team's default set. OAuth providers connect in
 //! their own controllers (`threads.rs`, `meta.rs`, `linkedin.rs`, `youtube.rs`, `x.rs`, `tiktok.rs`, `pinterest.rs`, `mastodon.rs`) and save through `save_account`, and so does `telegram.rs` (a bot token, no OAuth). The list takes an API
 //! token too; a set token sees only its set's accounts, each showing that set alone.
-use crate::bridge::{Old, OldBody};
+use crate::http::extract::State;
 use std::collections::{HashMap, HashSet};
 
 use crate::database::{ConnectionTrait, DbBackend, DbErr, Statement, TransactionTrait};
 use axum::{
-    extract::{Path, State},
+    extract::Path,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -123,7 +123,7 @@ async fn default_set(team_id: Uuid) -> Result<Uuid, DbErr> {
 #[utoipa::path(get, path = "/connections", tag = "connections",
     security(("session" = []), ("api_token" = [])),
     responses((status = 200, body = [Connection]), (status = 401, body = Error)))]
-pub async fn list(Old(State(app)): Old<State<AppState>>, Old(a): Old<Actor>) -> Response {
+pub async fn list(State(app): State<AppState>, a: Actor) -> Response {
     list_connections(&app, &a).await
 }
 
@@ -164,12 +164,10 @@ pub async fn list_connections(app: &AppState, a: &Actor) -> Response {
 /// Every provider and whether this install can connect it.
 #[utoipa::path(get, path = "/connections/providers", tag = "connections",
     responses((status = 200, body = [Provider]), (status = 401, body = Error)))]
-pub async fn providers(
-    Old(State(app)): Old<State<AppState>>,
-    Old(_): Old<CurrentUser>,
-) -> Json<Vec<Provider>> {
+pub async fn providers(State(app): State<AppState>, _: CurrentUser) -> Json<Vec<Provider>> {
     Json(
-        app.providers()
+        app.connectors
+            .providers()
             .into_iter()
             .map(|(p, configured)| Provider {
                 provider: p.into(),
@@ -190,18 +188,18 @@ pub async fn providers(
         (status = 401, body = Error), (status = 403, body = Error), (status = 422, body = Error),
         (status = 429, body = Error), (status = 502, body = Error)))]
 pub async fn connect_bluesky(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
-    Old(t): Old<InTeam>,
-    OldBody(Body(body)): OldBody<Body<BlueskyLogin>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    t: InTeam,
+    Body(body): Body<BlueskyLogin>,
 ) -> Response {
     if !t.role.manages() {
         return forbidden();
     }
     let user_id = t.current.0.id;
-    if !app.login_limiter.allow(&app.db, ip).await
-        || !app.connect_limiter.hit(&app.db, user_id).await
+    if !app.limiters.login.allow(&app.db, ip).await
+        || !app.limiters.connect.hit(&app.db, user_id).await
     {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
@@ -219,7 +217,7 @@ pub async fn connect_bluesky(
         Err(e) => return internal(e, "bluesky cap"),
     };
     // No credentials leave brain until the handle and its DID point at each other.
-    let id = match app.bluesky.resolve(&handle).await {
+    let id = match app.connectors.bluesky.resolve(&handle).await {
         Ok(id) => id,
         Err(e) => {
             // An outage is not the caller's attempt.
@@ -276,7 +274,11 @@ pub async fn connect_bluesky(
             }
         }
     };
-    let verified = app.bluesky.connect(id, &handle, &body.app_password).await;
+    let verified = app
+        .connectors
+        .bluesky
+        .connect(id, &handle, &body.app_password)
+        .await;
     if !matches!(verified, Err(BlueskyError::InvalidCredentials)) {
         daily_refund(&app.db, &failure).await;
     }
@@ -384,7 +386,7 @@ pub(crate) async fn save_account(
     refresh: impl IntoIterator<Item = AccountColumn>,
 ) -> Result<(bool, Connection), DbErr> {
     let txn = app.db.begin().await?;
-    if app.billing_enabled {
+    if app.site.billing_enabled {
         // One connect at a time per team, so two cannot both take the last place.
         txn.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -434,7 +436,7 @@ pub(crate) async fn save_account(
         // The same account disconnected within 30 days gets its history back (decision 0041).
         crate::services::account_archive::restore(&txn, &account).await;
     }
-    if created && app.billing_enabled {
+    if created && app.site.billing_enabled {
         let max = crate::services::billing::limits_of(true, &txn, team_id)
             .await?
             .accounts;
@@ -486,11 +488,11 @@ async fn locked(
     responses((status = 200, body = Connection), (status = 401, body = Error),
         (status = 403, body = Error), (status = 404, body = Error), (status = 422, body = Error)))]
 pub async fn update_sets(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
     Path(id): Path<Uuid>,
-    OldBody(Body(body)): OldBody<Body<AccountSets>>,
+    Body(body): Body<AccountSets>,
 ) -> Response {
     if !t.role.manages() {
         return forbidden();
@@ -538,11 +540,11 @@ pub async fn update_sets(
     responses((status = 200, body = Connection), (status = 401, body = Error),
         (status = 403, body = Error), (status = 404, body = Error)))]
 pub async fn update_default(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
     Path(id): Path<Uuid>,
-    OldBody(Body(body)): OldBody<Body<AccountDefault>>,
+    Body(body): Body<AccountDefault>,
 ) -> Response {
     if !t.role.manages() {
         return forbidden();
@@ -579,11 +581,11 @@ pub async fn update_default(
     responses((status = 200, body = Connection), (status = 401, body = Error),
         (status = 403, body = Error), (status = 404, body = Error), (status = 422, body = Error)))]
 pub async fn update_plan(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
     Path(id): Path<Uuid>,
-    OldBody(Body(body)): OldBody<Body<AccountPlan>>,
+    Body(body): Body<AccountPlan>,
 ) -> Response {
     if !t.role.manages() {
         return forbidden();
@@ -628,9 +630,9 @@ pub async fn update_plan(
     responses((status = 204), (status = 401, body = Error), (status = 403, body = Error),
         (status = 404, body = Error)))]
 pub async fn disconnect(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
     Path(id): Path<Uuid>,
 ) -> Response {
     if !t.role.manages() {

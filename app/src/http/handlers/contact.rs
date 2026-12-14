@@ -8,7 +8,6 @@ use axum::{
 use laravel::prelude::*;
 
 use crate::{
-    bridge::Old,
     http::{reply::error, request, requests::contact::NewMessage},
     state::AppState,
 };
@@ -23,15 +22,11 @@ use crate::services::turnstile;
         (status = 413, body = crate::http::resources::waitlist::Error), (status = 415, body = crate::http::resources::waitlist::Error),
         (status = 422, body = crate::http::resources::waitlist::Error), (status = 429, body = crate::http::resources::waitlist::Error),
         (status = 500, body = crate::http::resources::waitlist::Error), (status = 503, body = crate::http::resources::waitlist::Error)))]
-pub async fn send(
-    app: Inject<AppState>,
-    Old(ClientIp(ip)): Old<ClientIp>,
-    req: Request,
-) -> Response {
-    let Some(to) = app.contact_to.clone() else {
+pub async fn send(app: Inject<AppState>, ClientIp(ip): ClientIp, req: Request) -> Response {
+    let Some(to) = app.site.contact_to.clone() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "contact_unavailable").into_response();
     };
-    if !app.contact_limiter.allow(&app.db, ip).await {
+    if !app.limiters.contact.allow(&app.db, ip).await {
         return error(StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response();
     }
     let body = match request::json::<NewMessage>(req).await {
@@ -43,7 +38,7 @@ pub async fn send(
         Err(r) => return r.into_response(),
     };
     let token = message.turnstile_token.as_deref();
-    if let Err(r) = turnstile::check(app.turnstile.as_ref(), token, ip).await {
+    if let Err(r) = turnstile::check(app.site.turnstile.as_ref(), token, ip).await {
         return r.into_response();
     }
     let text = format!(

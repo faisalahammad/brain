@@ -671,10 +671,10 @@ impl Media {
             while running.len() < PARALLEL {
                 let Some(url) = left.pop() else { break };
                 let media = self.clone();
-                running.spawn(async move {
+                running.spawn(crate::http::task::keep(async move {
                     let got = tokio::time::timeout_at(until, media.probe(&url)).await;
                     (url, got.ok().flatten())
-                });
+                }));
             }
             match running.join_next().await {
                 Some(Ok((url, Some(got)))) => {
@@ -745,10 +745,10 @@ impl Media {
             while running.len() < PARALLEL {
                 let Some(url) = left.pop() else { break };
                 let (media, db) = (self.clone(), db.clone());
-                running.spawn(async move {
+                running.spawn(crate::http::task::keep(async move {
                     let got = media.ingest(&db, (post, group), &url, cap, until).await;
                     (url, got)
-                });
+                }));
             }
             // Each download stops itself at `until`, so this ends then too.
             match running.join_next().await {
@@ -1505,7 +1505,7 @@ pub async fn sweep(app: &AppState) -> Result<u64, DbErr> {
     let mut gone = app.media.release(&app.db, None, SWEEP_DAYS).await?;
     gone += app
         .media
-        .release_uploads(&app.db, UPLOAD_HOURS, app.billing_enabled)
+        .release_uploads(&app.db, UPLOAD_HOURS, app.site.billing_enabled)
         .await?;
     gone += app.media.release_orphans(&app.db, TEMP_AGE).await?;
     gone += crate::services::pictures::sweep(app, TEMP_AGE).await?;
@@ -1607,7 +1607,7 @@ fn sweep_temp(dir: &std::path::Path, older: Duration) -> u64 {
 /// (Threads): its storage key sealed with `ENCRYPTION_KEY`, plus an extension for its type. It
 /// serves the file only while the file is stored, which ends once its post settles.
 pub fn link(app: &AppState, file: &Stored) -> String {
-    sealed_link(&format!("{}/media/", app.brain_url), &app.cipher, file)
+    sealed_link(&format!("{}/media/", app.site.brain_url), &app.cipher, file)
 }
 
 /// `link` under `base`, brain's `/media/` URL.

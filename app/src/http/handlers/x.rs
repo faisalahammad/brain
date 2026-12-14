@@ -9,13 +9,9 @@
 //! renewing at once spend it once. A refresh X refuses sets `meta.reconnect`, which stays until
 //! the user connects the account again. A process that dies between X's answer and the commit
 //! loses the new refresh token, and the account then asks for a reconnect.
-use crate::bridge::Old;
 use crate::database::{ConnectionTrait, DbBackend, DbErr, Statement, TransactionTrait};
-use axum::{
-    extract::{Query, State},
-    http::HeaderMap,
-    response::Response,
-};
+use crate::http::extract::State;
+use axum::{extract::Query, http::HeaderMap, response::Response};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Duration, Utc};
 use socialreins_core::{oauth::pkce_challenge, token};
@@ -52,17 +48,19 @@ fn unseal_str(app: &AppState, sealed: &str) -> Option<String> {
 /// `GET /connections/x/redirect`: owners and admins of the current team only. `?inbox=1` also
 /// asks for the inbox permissions, which the X app must allow (see `INBOX_SCOPES`).
 pub async fn start(
-    Old(State(app)): Old<State<AppState>>,
+    State(app): State<AppState>,
     Query(q): Query<Start>,
-    Old(t): Old<Result<InTeam, Reply>>,
+    t: Result<InTeam, Reply>,
 ) -> Response {
-    let how = (PROVIDER, app.x.configured());
+    let how = (PROVIDER, app.connectors.x.configured());
     let verifier = token::new();
     let challenge = pkce_challenge(&verifier);
     let sealed = seal(&app, &verifier);
     let inbox = q.inbox.as_deref() == Some("1");
     oauth::start_with(&app, t, how, &sealed, |uri, state| {
-        app.x.authorize_url(uri, state, &challenge, inbox)
+        app.connectors
+            .x
+            .authorize_url(uri, state, &challenge, inbox)
     })
     .await
 }
@@ -74,6 +72,7 @@ async fn fetch(
     verifier: &str,
 ) -> Result<(Token, String, Profile), &'static str> {
     let exchanged = app
+        .connectors
         .x
         .exchange(code, &oauth::redirect_uri(app, PROVIDER), verifier)
         .await;
@@ -95,7 +94,7 @@ async fn fetch(
         tracing::warn!("x sent no refresh token");
         return Err("x_failed");
     };
-    match app.x.me(&token.access_token).await {
+    match app.connectors.x.me(&token.access_token).await {
         Ok(me) => Ok((token, refresh, me)),
         Err(e) => {
             log(&e, "profile");
@@ -114,11 +113,11 @@ fn log(e: &PostError, step: &str) {
 /// `GET /connect/x/callback`: X sends the browser here with `code` and `state`, or with `error`
 /// when the user said no.
 pub async fn callback(
-    Old(State(app)): Old<State<AppState>>,
+    State(app): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<Callback>,
 ) -> Response {
-    let how = (PROVIDER, app.x.configured());
+    let how = (PROVIDER, app.connectors.x.configured());
     let (team_id, user_id, code, sealed) = match oauth::finish_with(&app, &headers, q, how).await {
         Ok(found) => found,
         Err(landing) => return *landing,
@@ -266,7 +265,7 @@ async fn renew(app: &AppState, id: Uuid, within: Duration) -> Result<(String, bo
         .as_str()
         .and_then(|s| unseal_str(app, s));
     let refreshed = match &current {
-        Some(old) => app.x.refresh(old).await,
+        Some(old) => app.connectors.x.refresh(old).await,
         None => Err(PostError::Reconnect),
     };
     let known = meta.get("long_posts").cloned();
@@ -331,7 +330,7 @@ async fn renew(app: &AppState, id: Uuid, within: Duration) -> Result<(String, bo
 /// Asks X whether the account has a paid plan and keeps it as `meta.long_posts`; a failure leaves
 /// it unknown, for the next renewal to ask again.
 async fn learn_long_posts(app: &AppState, id: Uuid, access_token: &str) {
-    let Ok(me) = app.x.me(access_token).await else {
+    let Ok(me) = app.connectors.x.me(access_token).await else {
         return;
     };
     let saved = app

@@ -7,11 +7,11 @@
 //! `mode=login` a Google account without an account here lands on `/signup?error=no_account`,
 //! or on `/login?error=registration_disabled` when sign-up would refuse it.
 //! `GET /auth/providers` says whether Google is set up.
-use crate::bridge::Old;
 use crate::database::SqlErr;
 use crate::database::{ConnectionTrait, DbBackend, DbErr, Statement};
+use crate::http::extract::State;
 use axum::{
-    extract::{Query, State},
+    extract::Query,
     http::{header, HeaderMap, StatusCode},
     response::{AppendHeaders, IntoResponse, Redirect, Response},
     Json,
@@ -40,7 +40,7 @@ const STATE_MINUTES: i64 = 10;
 const DEFAULT_NEXT: &str = "/app";
 
 fn redirect_uri(app: &AppState) -> String {
-    format!("{}/auth/google/callback", app.brain_url)
+    format!("{}/auth/google/callback", app.site.brain_url)
 }
 
 fn not_configured() -> Response {
@@ -51,14 +51,14 @@ fn not_configured() -> Response {
 /// (`open`, `closed`, `domains`; `null` when it cannot be read) so the sign-up page can say when
 /// it is closed. `mail` says sign-in links are emailed (not only written to the server's log), so the
 /// sign-in page can say when they are not. The domain list stays private.
-pub async fn providers(Old(State(app)): Old<State<AppState>>) -> Json<serde_json::Value> {
-    let turnstile_site_key = app.turnstile.as_ref().map(|t| &t.site_key);
+pub async fn providers(State(app): State<AppState>) -> Json<serde_json::Value> {
+    let turnstile_site_key = app.site.turnstile.as_ref().map(|t| &t.site_key);
     let signup = crate::http::handlers::auth::signup_rules(&app)
         .await
         .ok()
         .map(|r| r.mode);
     Json(json!({
-        "google": app.google.get().is_some(),
+        "google": app.connectors.google.get().is_some(),
         "turnstile_site_key": turnstile_site_key,
         "signup": signup,
         "mail": app.settings.mail_provider() != "log",
@@ -67,14 +67,14 @@ pub async fn providers(Old(State(app)): Old<State<AppState>>) -> Json<serde_json
 
 /// `GET /auth/google/start?next=/path`: `next` must be a path on the web app, else `/app`.
 pub async fn start(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
     Query(q): Query<Start>,
 ) -> Response {
-    let Some(google) = app.google.get() else {
+    let Some(google) = app.connectors.google.get() else {
         return not_configured();
     };
-    if !app.login_limiter.allow(&app.db, ip).await {
+    if !app.limiters.login.allow(&app.db, ip).await {
         return refused(&app, "google_failed");
     }
     let next = q
@@ -235,18 +235,18 @@ async fn account_for(
 
 /// `GET /auth/google/callback`: Google sends the browser here with `code` and `state`.
 pub async fn callback(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Query(q): Query<Callback>,
 ) -> Response {
-    let Some(google) = app.google.get() else {
+    let Some(google) = app.connectors.google.get() else {
         return not_configured();
     };
     let clear = named_cookie(&app, STATE_COOKIE, COOKIE_PATH, "", 0);
     let fail =
         |code: &str| ([(header::SET_COOKIE, clear.clone())], refused(&app, code)).into_response();
-    if !app.login_limiter.allow(&app.db, ip).await {
+    if !app.limiters.login.allow(&app.db, ip).await {
         return fail("google_failed");
     }
     let (Some(code), Some(state)) = (q.code, q.state) else {
@@ -284,11 +284,11 @@ pub async fn callback(
         Ok(Outcome::Closed) => return fail("registration_disabled"),
         Ok(Outcome::Conflict) => return fail("google_failed"),
         Ok(Outcome::Waitlisted) => {
-            let to = format!("{}/signup?waitlisted=1", app.web_url);
+            let to = format!("{}/signup?waitlisted=1", app.site.web_url);
             return ([(header::SET_COOKIE, clear)], Redirect::to(&to)).into_response();
         }
         Ok(Outcome::NoAccount) => {
-            let to = format!("{}/signup?error=no_account", app.web_url);
+            let to = format!("{}/signup?error=no_account", app.site.web_url);
             return ([(header::SET_COOKIE, clear)], Redirect::to(&to)).into_response();
         }
         Err(e) => {
@@ -306,13 +306,14 @@ pub async fn callback(
     // `next` passed `safe_next` before it was stored; checked again on the way out.
     let next = oauth::safe_next(&next).unwrap_or(DEFAULT_NEXT);
     let to = match (created, next) {
-        (false, next) => format!("{}{next}", app.web_url),
-        (true, DEFAULT_NEXT) => format!("{}/welcome", app.web_url),
+        (false, next) => format!("{}{next}", app.site.web_url),
+        (true, DEFAULT_NEXT) => format!("{}/welcome", app.site.web_url),
         // A new account keeps where it was going, e.g. an invitation.
-        (true, next) => {
-            reqwest::Url::parse_with_params(&format!("{}/welcome", app.web_url), [("next", next)])
-                .map_or_else(|_| format!("{}/welcome", app.web_url), String::from)
-        }
+        (true, next) => reqwest::Url::parse_with_params(
+            &format!("{}/welcome", app.site.web_url),
+            [("next", next)],
+        )
+        .map_or_else(|_| format!("{}/welcome", app.site.web_url), String::from),
     };
     (
         AppendHeaders([(header::SET_COOKIE, session), (header::SET_COOKIE, clear)]),

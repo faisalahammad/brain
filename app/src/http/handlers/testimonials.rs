@@ -3,11 +3,11 @@
 //! empties it, and `permission` records whether the person agreed to it being published again.
 //! Any member adds one; only the person who did, or an owner or admin, changes or removes it.
 use super::pages::checked_report;
-use crate::bridge::{Old, OldBody};
 use crate::database::{ConnectionTrait, DbBackend, DbErr, Statement};
+use crate::http::extract::State;
 use crate::http::requests::pages::NewReport;
 use axum::{
-    extract::{rejection::QueryRejection, Path, Query, State},
+    extract::{rejection::QueryRejection, Path, Query},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -91,10 +91,7 @@ fn may_change(a: &Actor, t: &TestimonialRow) -> bool {
     security(("session" = []), ("api_token" = [])), params(TestimonialQuery),
     responses((status = 200, body = TestimonialPage), (status = 401, body = Error),
         (status = 403, body = Error), (status = 422, body = Error)))]
-pub async fn index(
-    Old(a): Old<Actor>,
-    Old(q): Old<Result<Query<TestimonialQuery>, QueryRejection>>,
-) -> Response {
+pub async fn index(a: Actor, q: Result<Query<TestimonialQuery>, QueryRejection>) -> Response {
     if let Some(res) = refuses_set_token(&a) {
         return res;
     }
@@ -138,10 +135,7 @@ pub async fn index(
     responses((status = 201, body = Testimonial), (status = 401, body = Error),
         (status = 403, body = Error), (status = 404, body = Error),
         (status = 409, body = Error), (status = 422, body = Error)))]
-pub async fn create(
-    Old(a): Old<Actor>,
-    OldBody(Body(input)): OldBody<Body<TestimonialInput>>,
-) -> Response {
+pub async fn create(a: Actor, Body(input): Body<TestimonialInput>) -> Response {
     if let Some(res) = refuses_set_token(&a) {
         return res;
     }
@@ -211,9 +205,9 @@ pub async fn create(
     responses((status = 200, body = Testimonial), (status = 401, body = Error),
         (status = 403, body = Error), (status = 404, body = Error), (status = 422, body = Error)))]
 pub async fn update(
-    Old(a): Old<Actor>,
+    a: Actor,
     Path(id): Path<Uuid>,
-    OldBody(Body(input)): OldBody<Body<TestimonialChange>>,
+    Body(input): Body<TestimonialChange>,
 ) -> Response {
     if let Some(res) = refuses_set_token(&a) {
         return res;
@@ -282,7 +276,7 @@ pub async fn update(
         ("Idempotency-Key" = Option<String>, Header, description = IDEMPOTENCY)),
     responses((status = 204), (status = 401, body = Error), (status = 403, body = Error),
         (status = 404, body = Error)))]
-pub async fn destroy(Old(a): Old<Actor>, Path(id): Path<Uuid>) -> Response {
+pub async fn destroy(a: Actor, Path(id): Path<Uuid>) -> Response {
     if let Some(res) = refuses_set_token(&a) {
         return res;
     }
@@ -333,11 +327,11 @@ const WALL_MAX: u64 = 200;
             headers(("Cache-Control" = String, description = "`public, max-age=300`"))),
         (status = 404, body = Error), (status = 429, body = Error)))]
 pub async fn wall(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
     Path(team): Path<String>,
 ) -> Response {
-    if !app.wall_limiter.allow(&app.db, ip).await {
+    if !app.limiters.wall.allow(&app.db, ip).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let named = team.trim().to_ascii_lowercase();
@@ -405,13 +399,13 @@ const WALL_REPORTS_PER_DAY: i64 = 200;
         (status = 422, body = Error), (status = 429, body = Error), (status = 500, body = Error),
         (status = 503, body = Error)))]
 pub async fn report_wall(
-    Old(State(app)): Old<State<AppState>>,
-    Old(ClientIp(ip)): Old<ClientIp>,
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
     Path(team): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
     use axum::extract::FromRequest;
-    if !app.contact_limiter.allow(&app.db, ip).await {
+    if !app.limiters.contact.allow(&app.db, ip).await {
         return reply(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let body = match Json::<NewReport>::from_request(request, &()).await {
@@ -423,7 +417,7 @@ pub async fn report_wall(
         Err(code) => return reply(StatusCode::UNPROCESSABLE_ENTITY, code),
     };
     if let Err(r) = crate::services::turnstile::check(
-        app.turnstile.as_ref(),
+        app.site.turnstile.as_ref(),
         body.turnstile_token.as_deref(),
         ip,
     )
@@ -487,14 +481,14 @@ pub async fn report_wall(
             false
         }
     };
-    if let (true, Some(to)) = (mailed, app.contact_to.clone()) {
+    if let (true, Some(to)) = (mailed, app.site.contact_to.clone()) {
         let text = format!(
             "Wall: {}/wall/{address}\nTeam: {}\nReason: {}\nFrom: {}\n\n{message}\n\nTake it down in the admin console: {}/admin/reports\n",
-            app.web_url,
+            app.site.web_url,
             team::inert(&row.name),
             body.reason,
             contact.as_deref().unwrap_or("not given"),
-            app.web_url,
+            app.site.web_url,
         );
         let subject = format!("Wall report ({}): {address}", body.reason);
         let sent = app

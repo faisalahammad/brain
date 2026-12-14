@@ -3,12 +3,12 @@
 //! themselves. Only for a site admin (`admins.rs`), signed in with the session cookie (API tokens
 //! do not reach it: `CurrentUser` reads the cookie alone). Nothing here returns post bodies,
 //! tokens or any credential: a social app's secret goes in and is never given back. The waitlist list itself is `waitlist::admin_list`.
-use crate::bridge::{Old, OldBody};
+use crate::http::extract::State;
 use std::collections::BTreeMap;
 
 use crate::database::{ConnectionTrait, DbBackend, DbErr, QueryResult, Statement};
 use axum::{
-    extract::{rejection::QueryRejection, FromRequestParts, Path, Query, State},
+    extract::{rejection::QueryRejection, FromRequestParts, Path, Query},
     http::{request::Parts, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -58,10 +58,11 @@ const MAX_INVITE_BATCH: usize = 50;
 /// for anyone else.
 pub struct Admin(pub CurrentUser);
 
-impl FromRequestParts<AppState> for Admin {
+impl<S: Send + Sync> FromRequestParts<S> for Admin {
     type Rejection = Reply;
 
-    async fn from_request_parts(parts: &mut Parts, app: &AppState) -> Result<Self, Reply> {
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Reply> {
+        let app = &crate::http::extract::app_of().await?;
         let current = CurrentUser::from_request_parts(parts, app).await?;
         if !is_admin(app, &current.0.email).await {
             return Err(error(StatusCode::FORBIDDEN, "forbidden"));
@@ -101,7 +102,7 @@ fn counts(row: &QueryResult, col: &str) -> Result<BTreeMap<String, i64>, DbErr> 
 #[utoipa::path(get, path = "/admin/overview", tag = "admin", security(("session" = [])),
     responses((status = 200, body = Overview), (status = 401, body = Error),
         (status = 403, body = Error), (status = 500, body = Error)))]
-pub async fn overview(Old(State(app)): Old<State<AppState>>, Old(_): Old<Admin>) -> Response {
+pub async fn overview(State(app): State<AppState>, _: Admin) -> Response {
     let found = async {
         let row = app
             .db
@@ -176,9 +177,9 @@ async fn total(app: &AppState, sql: &str, pattern: &str) -> Result<i64, DbErr> {
     responses((status = 200, body = AdminUsers), (status = 401, body = Error),
         (status = 403, body = Error), (status = 422, body = Error), (status = 500, body = Error)))]
 pub async fn users(
-    Old(State(app)): Old<State<AppState>>,
-    Old(_): Old<Admin>,
-    Old(q): Old<Result<Query<ListQuery>, QueryRejection>>,
+    State(app): State<AppState>,
+    _: Admin,
+    q: Result<Query<ListQuery>, QueryRejection>,
 ) -> Response {
     let Some((pattern, limit, offset)) = page(q) else {
         return reply(StatusCode::UNPROCESSABLE_ENTITY, "invalid_query");
@@ -235,9 +236,9 @@ const TEAMS: &str = "SELECT t.id, t.name, t.created_at, \
     responses((status = 200, body = AdminTeams), (status = 401, body = Error),
         (status = 403, body = Error), (status = 422, body = Error), (status = 500, body = Error)))]
 pub async fn teams(
-    Old(State(app)): Old<State<AppState>>,
-    Old(_): Old<Admin>,
-    Old(q): Old<Result<Query<ListQuery>, QueryRejection>>,
+    State(app): State<AppState>,
+    _: Admin,
+    q: Result<Query<ListQuery>, QueryRejection>,
 ) -> Response {
     let Some((pattern, limit, offset)) = page(q) else {
         return reply(StatusCode::UNPROCESSABLE_ENTITY, "invalid_query");
@@ -245,7 +246,7 @@ pub async fn teams(
     let found = async {
         let count = "SELECT count(*) AS n FROM teams t WHERE t.name ILIKE $1";
         let total = total(&app, count, &pattern).await?;
-        let default = app.team_storage_bytes;
+        let default = app.site.team_storage_bytes;
         let values = [pattern.into(), limit.into(), offset.into(), default.into()];
         let rows = app.db.query_all_raw(stmt(TEAMS, values)).await?;
         let teams = rows
@@ -286,10 +287,10 @@ async fn send_invite(app: &AppState, email: &str) -> Result<(), String> {
          3. Connect a social account, then write a post and publish or schedule it.\n\n\
          Create my account:\n\n{}/signup\n\n\
          If you did not join the waitlist, ignore this email.\n",
-        app.web_url
+        app.site.web_url
     );
     app.mailer
-        .send(email, INVITE_SUBJECT, text, &app.web_url)
+        .send(email, INVITE_SUBJECT, text, &app.site.web_url)
         .await
 }
 
@@ -301,9 +302,9 @@ async fn send_invite(app: &AppState, email: &str) -> Result<(), String> {
     responses((status = 200, body = Approval), (status = 401, body = Error),
         (status = 403, body = Error), (status = 404, body = Error), (status = 500, body = Error)))]
 pub async fn approve(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(_): Old<Admin>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    _: Admin,
     Path(id): Path<Uuid>,
 ) -> Response {
     let found = async {
@@ -355,9 +356,9 @@ fn not_invited() -> laravel::db::Builder<WaitlistSignup> {
     responses((status = 200, body = InvitePreview), (status = 401, body = Error),
         (status = 403, body = Error), (status = 422, body = Error), (status = 500, body = Error)))]
 pub async fn invite_preview(
-    Old(State(app)): Old<State<AppState>>,
-    Old(_): Old<Admin>,
-    Old(q): Old<Result<Query<InviteQuery>, QueryRejection>>,
+    State(app): State<AppState>,
+    _: Admin,
+    q: Result<Query<InviteQuery>, QueryRejection>,
 ) -> Response {
     let count = match q {
         Ok(Query(InviteQuery { count: Some(n) })) if (1..=MAX_INVITE_BATCH as u64).contains(&n) => {
@@ -407,10 +408,10 @@ pub async fn invite_preview(
         (status = 401, body = Error), (status = 403, body = Error), (status = 413, body = Error),
         (status = 415, body = Error), (status = 422, body = Error), (status = 500, body = Error)))]
 pub async fn invite(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
-    OldBody(Body(body)): OldBody<Body<InviteBody>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
+    Body(body): Body<InviteBody>,
 ) -> Response {
     if !current.recent() {
         return reply(StatusCode::FORBIDDEN, "reauth_required");
@@ -528,7 +529,7 @@ pub async fn invite(
     security(("session" = [])), params(("id" = Uuid, Path,)),
     responses((status = 204), (status = 401, body = Error), (status = 403, body = Error),
         (status = 404, body = Error), (status = 500, body = Error)))]
-pub async fn remove(Old(_): Old<FromWeb>, Old(_): Old<Admin>, Path(id): Path<Uuid>) -> Response {
+pub async fn remove(_: FromWeb, _: Admin, Path(id): Path<Uuid>) -> Response {
     let deleted = WaitlistSignup::query()
         .filter(WaitlistSignup::id.eq(id))
         .delete()
@@ -556,7 +557,7 @@ const PAGE_REPORTS: &str = "SELECT r.id, r.kind, \
 #[utoipa::path(get, path = "/admin/page-reports", tag = "admin", security(("session" = [])),
     responses((status = 200, body = PageReports), (status = 401, body = Error),
         (status = 403, body = Error), (status = 500, body = Error)))]
-pub async fn page_reports(Old(State(app)): Old<State<AppState>>, Old(_): Old<Admin>) -> Response {
+pub async fn page_reports(State(app): State<AppState>, _: Admin) -> Response {
     let found = async {
         let rows = app.db.query_all_raw(stmt(PAGE_REPORTS, [])).await?;
         rows.iter()
@@ -591,11 +592,11 @@ pub async fn page_reports(Old(State(app)): Old<State<AppState>>, Old(_): Old<Adm
     responses((status = 204), (status = 401, body = Error), (status = 403, body = Error),
         (status = 404, body = Error), (status = 500, body = Error)))]
 pub async fn take_down(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(_): Old<Admin>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    _: Admin,
     Path(code): Path<String>,
-    OldBody(Body(body)): OldBody<Body<TakeDown>>,
+    Body(body): Body<TakeDown>,
 ) -> Response {
     let sql = "UPDATE post_pages SET taken_down_at = CASE WHEN $2 THEN COALESCE(taken_down_at, now()) END \
                WHERE code = $1";
@@ -621,11 +622,11 @@ pub async fn take_down(
         (status = 403, body = Error), (status = 404, body = Error),
         (status = 500, body = Error)))]
 pub async fn disable_short_link(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(current): Old<Admin>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    current: Admin,
     Path(code): Path<String>,
-    OldBody(Body(body)): OldBody<Body<DisableShortLink>>,
+    Body(body): Body<DisableShortLink>,
 ) -> Response {
     let sql = "UPDATE short_links l \
                SET disabled_at = CASE WHEN $2 THEN COALESCE(l.disabled_at, now()) END \
@@ -674,11 +675,11 @@ pub async fn disable_short_link(
     responses((status = 204), (status = 401, body = Error), (status = 403, body = Error),
         (status = 404, body = Error), (status = 500, body = Error)))]
 pub async fn hide_wall(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(current): Old<Admin>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    current: Admin,
     Path(team): Path<String>,
-    OldBody(Body(body)): OldBody<Body<HideWall>>,
+    Body(body): Body<HideWall>,
 ) -> Response {
     let named = team.trim().to_ascii_lowercase();
     let sql = "UPDATE teams SET wall_hidden = $2, \
@@ -712,11 +713,11 @@ pub async fn hide_wall(
         (status = 404, body = Error), (status = 409, body = Error), (status = 422, body = Error),
         (status = 500, body = Error)))]
 pub async fn comp_plan(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
     Path(id): Path<Uuid>,
-    OldBody(Body(body)): OldBody<Body<CompPlan>>,
+    Body(body): Body<CompPlan>,
 ) -> Response {
     if !current.recent() {
         return reply(StatusCode::FORBIDDEN, "reauth_required");
@@ -764,9 +765,9 @@ pub async fn comp_plan(
     responses((status = 204), (status = 401, body = Error), (status = 403, body = Error),
         (status = 404, body = Error), (status = 500, body = Error)))]
 pub async fn end_comp_plan(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
     Path(id): Path<Uuid>,
 ) -> Response {
     if !current.recent() {
@@ -796,11 +797,11 @@ pub async fn end_comp_plan(
         (status = 403, body = Error), (status = 404, body = Error), (status = 422, body = Error),
         (status = 500, body = Error)))]
 pub async fn grant_credits(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
     Path(id): Path<Uuid>,
-    OldBody(Body(body)): OldBody<Body<NewCredits>>,
+    Body(body): Body<NewCredits>,
 ) -> Response {
     if !current.recent() {
         return reply(StatusCode::FORBIDDEN, "reauth_required");
@@ -837,10 +838,7 @@ pub async fn grant_credits(
 #[utoipa::path(get, path = "/admin/settings/signup", tag = "admin", security(("session" = [])),
     responses((status = 200, body = SignupSettings), (status = 401, body = Error),
         (status = 403, body = Error), (status = 500, body = Error)))]
-pub async fn signup_settings(
-    Old(State(app)): Old<State<AppState>>,
-    Old(_): Old<Admin>,
-) -> Response {
+pub async fn signup_settings(State(app): State<AppState>, _: Admin) -> Response {
     match signup_rules(&app).await {
         Ok(rules) => Json(SignupSettings {
             mode: rules.mode,
@@ -862,10 +860,10 @@ pub async fn signup_settings(
         (status = 401, body = Error), (status = 403, body = Error), (status = 413, body = Error),
         (status = 415, body = Error), (status = 422, body = Error), (status = 500, body = Error)))]
 pub async fn save_signup_settings(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
-    OldBody(Body(body)): OldBody<Body<NewSignupSettings>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
+    Body(body): Body<NewSignupSettings>,
 ) -> Response {
     if !current.recent() {
         return reply(StatusCode::FORBIDDEN, "reauth_required");
@@ -906,7 +904,7 @@ fn social_app(app: &AppState, s: Status) -> SocialApp {
         .network
         .callbacks
         .iter()
-        .map(|c| format!("{}{c}", app.brain_url))
+        .map(|c| format!("{}{c}", app.site.brain_url))
         .collect();
     SocialApp {
         provider: s.network.key.into(),
@@ -946,8 +944,8 @@ fn social_app_error(e: SaveError, what: &str) -> Response {
 #[utoipa::path(get, path = "/admin/settings/apps", tag = "admin", security(("session" = [])),
     responses((status = 200, body = [SocialApp]), (status = 401, body = Error),
         (status = 403, body = Error), (status = 500, body = Error)))]
-pub async fn social_apps(Old(State(app)): Old<State<AppState>>, Old(_): Old<Admin>) -> Response {
-    match app.provider_apps.statuses(&app.db).await {
+pub async fn social_apps(State(app): State<AppState>, _: Admin) -> Response {
+    match app.connectors.provider_apps.statuses(&app.db).await {
         Ok(list) => Json(
             list.into_iter()
                 .map(|s| social_app(&app, s))
@@ -970,11 +968,11 @@ pub async fn social_apps(Old(State(app)): Old<State<AppState>>, Old(_): Old<Admi
         (status = 413, body = Error), (status = 415, body = Error), (status = 422, body = Error),
         (status = 500, body = Error)))]
 pub async fn save_social_app(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
     Path(provider): Path<String>,
-    OldBody(Body(body)): OldBody<Body<NewSocialApp>>,
+    Body(body): Body<NewSocialApp>,
 ) -> Response {
     if !current.recent() {
         return reply(StatusCode::FORBIDDEN, "reauth_required");
@@ -985,6 +983,7 @@ pub async fn save_social_app(
         extra: body.extra,
     };
     match app
+        .connectors
         .provider_apps
         .save(&app.db, &provider, current.0.id, input)
         .await
@@ -1005,15 +1004,20 @@ pub async fn save_social_app(
     responses((status = 200, body = SocialApp), (status = 401, body = Error),
         (status = 403, body = Error), (status = 404, body = Error), (status = 500, body = Error)))]
 pub async fn remove_social_app(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
     Path(provider): Path<String>,
 ) -> Response {
     if !current.recent() {
         return reply(StatusCode::FORBIDDEN, "reauth_required");
     }
-    match app.provider_apps.remove(&app.db, &provider).await {
+    match app
+        .connectors
+        .provider_apps
+        .remove(&app.db, &provider)
+        .await
+    {
         Ok(status) => {
             tracing::info!(admin = %current.0.email, provider, "social app removed");
             Json(social_app(&app, status)).into_response()
@@ -1048,7 +1052,7 @@ async fn admin_list(app: &AppState) -> Response {
 #[utoipa::path(get, path = "/admin/admins", tag = "admin", security(("session" = [])),
     responses((status = 200, body = AdminList), (status = 401, body = Error),
         (status = 403, body = Error), (status = 500, body = Error)))]
-pub async fn admins(Old(State(app)): Old<State<AppState>>, Old(_): Old<Admin>) -> Response {
+pub async fn admins(State(app): State<AppState>, _: Admin) -> Response {
     admin_list(&app).await
 }
 
@@ -1061,10 +1065,10 @@ pub async fn admins(Old(State(app)): Old<State<AppState>>, Old(_): Old<Admin>) -
         (status = 401, body = Error), (status = 403, body = Error), (status = 413, body = Error),
         (status = 415, body = Error), (status = 422, body = Error), (status = 500, body = Error)))]
 pub async fn add_admin(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
-    OldBody(Body(body)): OldBody<Body<NewAdmin>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
+    Body(body): Body<NewAdmin>,
 ) -> Response {
     if !current.recent() {
         return reply(StatusCode::FORBIDDEN, "reauth_required");
@@ -1087,9 +1091,9 @@ pub async fn add_admin(
     responses((status = 200, body = AdminList), (status = 401, body = Error),
         (status = 403, body = Error), (status = 422, body = Error), (status = 500, body = Error)))]
 pub async fn remove_admin(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
     Path(email): Path<String>,
 ) -> Response {
     if !current.recent() {
@@ -1125,8 +1129,8 @@ fn server_settings(app: &AppState) -> ServerSettings {
                 } else {
                     match g.key {
                         "ai" => Some(app.ai.key().is_some()),
-                        "billing" => Some(app.billing_enabled && app.stripe.configured()),
-                        "site" => Some(app.turnstile.is_some()),
+                        "billing" => Some(app.site.billing_enabled && app.stripe.configured()),
+                        "site" => Some(app.site.turnstile.is_some()),
                         _ => None,
                     }
                 },
@@ -1181,10 +1185,7 @@ fn settings_error(e: SettingsError, what: &str) -> Response {
 #[utoipa::path(get, path = "/admin/server-settings", tag = "admin", security(("session" = [])),
     responses((status = 200, body = ServerSettings), (status = 401, body = Error),
         (status = 403, body = Error), (status = 500, body = Error)))]
-pub async fn server_settings_list(
-    Old(State(app)): Old<State<AppState>>,
-    Old(_): Old<Admin>,
-) -> Response {
+pub async fn server_settings_list(State(app): State<AppState>, _: Admin) -> Response {
     Json(server_settings(&app)).into_response()
 }
 
@@ -1199,10 +1200,10 @@ pub async fn server_settings_list(
         (status = 413, body = Error), (status = 415, body = Error), (status = 422, body = Error),
         (status = 500, body = Error)))]
 pub async fn save_server_settings(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
-    OldBody(Body(body)): OldBody<Body<NewServerSettings>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
+    Body(body): Body<NewServerSettings>,
 ) -> Response {
     if !current.recent() {
         return reply(StatusCode::FORBIDDEN, "reauth_required");
@@ -1226,9 +1227,9 @@ pub async fn save_server_settings(
         (status = 403, body = Error), (status = 404, body = Error), (status = 422, body = Error),
         (status = 500, body = Error)))]
 pub async fn remove_server_setting(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
     Path(key): Path<String>,
 ) -> Response {
     if !current.recent() {
@@ -1253,10 +1254,10 @@ pub async fn remove_server_setting(
         (status = 403, body = Error), (status = 413, body = Error), (status = 415, body = Error),
         (status = 422, body = Error), (status = 502, body = Error), (status = 500, body = Error)))]
 pub async fn send_test_mail(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
-    OldBody(Body(body)): OldBody<Body<TestMail>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
+    Body(body): Body<TestMail>,
 ) -> Response {
     if !current.recent() {
         return reply(StatusCode::FORBIDDEN, "reauth_required");
@@ -1271,7 +1272,7 @@ pub async fn send_test_mail(
         .to_owned();
     match app
         .mailer
-        .send(&to, "SocialReins test email", text, &app.web_url)
+        .send(&to, "SocialReins test email", text, &app.site.web_url)
         .await
     {
         Ok(()) => Json(TestMailSent { ok: true }).into_response(),
@@ -1292,9 +1293,9 @@ pub async fn send_test_mail(
         (status = 403, body = Error), (status = 422, body = Error), (status = 502, body = Error),
         (status = 500, body = Error)))]
 pub async fn test_storage(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
 ) -> Response {
     if !current.recent() {
         return reply(StatusCode::FORBIDDEN, "reauth_required");
@@ -1333,11 +1334,11 @@ pub async fn test_storage(
         (status = 403, body = Error), (status = 404, body = Error), (status = 422, body = Error),
         (status = 500, body = Error)))]
 pub async fn storage_budget(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(Admin(current)): Old<Admin>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    Admin(current): Admin,
     Path(id): Path<Uuid>,
-    OldBody(Body(body)): OldBody<Body<NewStorageBudget>>,
+    Body(body): Body<NewStorageBudget>,
 ) -> Response {
     if !current.recent() {
         return reply(StatusCode::FORBIDDEN, "reauth_required");
@@ -1366,7 +1367,7 @@ pub async fn storage_budget(
                 "SELECT (SELECT coalesce(sum(size), 0)::bigint FROM media_uploads \
                     WHERE team_id = $1) AS used, \
                  coalesce(storage_budget_bytes, $2::bigint) AS budget FROM teams WHERE id = $1",
-                [id.into(), app.team_storage_bytes.into()],
+                [id.into(), app.site.team_storage_bytes.into()],
             ))
             .await?
             .ok_or_else(|| DbErr::Custom("team went away".into()))?;

@@ -3,11 +3,9 @@
 //! only thing that writes a team's subscription (`subscriptions`), and a team is only trusted
 //! through the id brain put in the subscription's metadata, never through anything the browser
 //! sends back.
-use crate::bridge::{Old, OldBody};
 use crate::database::{ConnectionTrait, DbBackend, DbErr, Statement, TransactionTrait};
 use axum::{
     body::Bytes,
-    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -17,6 +15,7 @@ use serde_json::Value;
 use socialreins_core::team::Role;
 use uuid::Uuid;
 
+use crate::http::extract::State;
 use crate::http::handlers::auth::{internal, Body, FromWeb};
 use crate::http::handlers::teams::InTeam;
 use crate::http::handlers::waitlist::error;
@@ -98,7 +97,7 @@ fn gate(app: &AppState, t: &InTeam) -> Option<Response> {
     if !t.current.recent() {
         return Some(reply(StatusCode::FORBIDDEN, "reauth_required"));
     }
-    if !app.billing_enabled || !app.stripe.configured() {
+    if !app.site.billing_enabled || !app.stripe.configured() {
         return Some(reply(
             StatusCode::SERVICE_UNAVAILABLE,
             "billing_unavailable",
@@ -128,10 +127,10 @@ fn alert_admins(app: &AppState, subject: &str, text: String) {
     let app = app.clone();
     let subject = subject.to_owned();
     crate::http::task::spawn(async move {
-        for to in &app.admin_emails {
+        for to in &app.site.admin_emails {
             if let Err(e) = app
                 .mailer
-                .send(to, &subject, text.clone(), &app.web_url)
+                .send(to, &subject, text.clone(), &app.site.web_url)
                 .await
             {
                 tracing::warn!(error = %e, "stripe alert mail not sent");
@@ -155,10 +154,10 @@ type Alert = (&'static str, String);
         (status = 403, body = Error), (status = 409, body = Error), (status = 422, body = Error),
         (status = 502, body = Error), (status = 503, body = Error)))]
 pub async fn checkout(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    OldBody(Body(body)): OldBody<Body<CheckoutInput>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    Body(body): Body<CheckoutInput>,
 ) -> Response {
     if let Some(res) = gate(&app, &t) {
         return res;
@@ -177,7 +176,7 @@ pub async fn checkout(
         return reply(StatusCode::CONFLICT, "already_subscribed");
     }
     let team = t.team.id.to_string();
-    let web = &app.web_url;
+    let web = &app.site.web_url;
     let mut form = vec![
         ("mode".to_owned(), "subscription".to_owned()),
         ("line_items[0][price]".to_owned(), price.to_owned()),
@@ -235,10 +234,10 @@ pub async fn checkout(
         (status = 403, body = Error), (status = 422, body = Error), (status = 502, body = Error),
         (status = 503, body = Error)))]
 pub async fn buy_credits(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-    OldBody(Body(body)): OldBody<Body<CreditsInput>>,
+    _: FromWeb,
+    State(app): State<AppState>,
+    t: InTeam,
+    Body(body): Body<CreditsInput>,
 ) -> Response {
     if let Some(res) = gate(&app, &t) {
         return res;
@@ -254,7 +253,7 @@ pub async fn buy_credits(
         Err(e) => return internal(e, "billing read"),
     };
     let team = t.team.id.to_string();
-    let web = &app.web_url;
+    let web = &app.site.web_url;
     let mut form = vec![
         ("mode".to_owned(), "payment".to_owned()),
         ("line_items[0][price]".to_owned(), price.to_owned()),
@@ -304,11 +303,7 @@ pub async fn buy_credits(
     responses((status = 200, body = Redirect), (status = 401, body = Error),
         (status = 403, body = Error), (status = 409, body = Error), (status = 502, body = Error),
         (status = 503, body = Error)))]
-pub async fn portal(
-    Old(_): Old<FromWeb>,
-    Old(State(app)): Old<State<AppState>>,
-    Old(t): Old<InTeam>,
-) -> Response {
+pub async fn portal(_: FromWeb, State(app): State<AppState>, t: InTeam) -> Response {
     if let Some(res) = gate(&app, &t) {
         return res;
     }
@@ -319,7 +314,7 @@ pub async fn portal(
     let Some(customer) = customer else {
         return reply(StatusCode::CONFLICT, "no_customer");
     };
-    let back = format!("{}/billing", app.web_url);
+    let back = format!("{}/billing", app.site.web_url);
     match app.stripe.portal(&customer, &back).await {
         Ok(url) => Json(Redirect { url }).into_response(),
         Err(e) => {
@@ -615,7 +610,7 @@ async fn tell_owners(app: &AppState, team: Uuid, notice: Notice) {
         Ok(f) => f,
         Err(e) => return tracing::error!(error = %e, %team, "billing mail: owners not read"),
     };
-    let billing = format!("{}/billing", app.web_url);
+    let billing = format!("{}/billing", app.site.web_url);
     let (subject, text) = match notice {
         Notice::TrialEnds(at) => (
             format!("Your SocialReins trial ends on {}", at.format("%Y-%m-%d")),
@@ -647,7 +642,7 @@ async fn tell_owners(app: &AppState, team: Uuid, notice: Notice) {
     for email in to {
         if let Err(e) = app
             .mailer
-            .send(&email, &subject, text.clone(), &app.web_url)
+            .send(&email, &subject, text.clone(), &app.site.web_url)
             .await
         {
             tracing::warn!(error = %e, %team, "billing mail not sent");
@@ -803,11 +798,7 @@ async fn take_back(
 /// `.deleted`, and `checkout.session.completed` and `.async_payment_succeeded` (credit packs).
 /// The owners are mailed when a live plan ends, on `customer.subscription.trial_will_end` and on
 /// the first `invoice.payment_failed` of an invoice. Every other event is taken and ignored.
-pub async fn receive(
-    Old(State(app)): Old<State<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+pub async fn receive(State(app): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     if !app.stripe.webhook_on() {
         return reply(StatusCode::NOT_FOUND, "not_found");
     }

@@ -10,13 +10,8 @@
 //! `mastodon` with platform id `<account id>@<host>` and handle `@user@host`; `meta.host` is the
 //! server and `meta.limits` its limits, refreshed daily (`refresh_limits`). Mastodon tokens do
 //! not expire: there is no renewal, and a revoked one fails a post with "reconnect".
-use crate::bridge::Old;
 use crate::database::{ConnectionTrait, DbBackend, DbErr, Statement, TransactionTrait};
-use axum::{
-    extract::{Query, State},
-    http::HeaderMap,
-    response::Response,
-};
+use axum::{extract::Query, http::HeaderMap, response::Response};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -24,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use socialreins_core::{oauth::pkce_challenge, token};
 use uuid::Uuid;
 
+use crate::http::extract::State;
 use crate::http::handlers::connections::{save_account, AccountColumn, NewAccount};
 use crate::http::handlers::{teams::InTeam, waitlist::Reply};
 use crate::http::requests::mastodon::Start;
@@ -95,7 +91,7 @@ async fn client_id(app: &AppState, host: &str) -> Result<String, &'static str> {
             return Err("internal");
         }
     }
-    let (id, secret) = match app.mastodon.register(host, &redirect).await {
+    let (id, secret) = match app.connectors.mastodon.register(host, &redirect).await {
         Ok(found) => found,
         Err(e) => {
             log(&e, "app registration");
@@ -140,9 +136,9 @@ async fn client_id(app: &AppState, host: &str) -> Result<String, &'static str> {
 /// Lands back on the connections page with `connect_error` `invalid_host`, `not_mastodon`,
 /// `mastodon_unreachable`, `mastodon_failed` or `rate_limited` when it cannot start.
 pub async fn start(
-    Old(State(app)): Old<State<AppState>>,
+    State(app): State<AppState>,
     Query(q): Query<Start>,
-    Old(t): Old<Result<InTeam, Reply>>,
+    t: Result<InTeam, Reply>,
 ) -> Response {
     let fail = |code| oauth::back_failed(&app, PROVIDER, code);
     let Ok(t) = t else {
@@ -167,7 +163,7 @@ pub async fn start(
             return fail("internal");
         }
     }
-    let limits = match app.mastodon.instance(&host).await {
+    let limits = match app.connectors.mastodon.instance(&host).await {
         Ok(limits) => limits,
         Err(e) => return fail(e.code()),
     };
@@ -185,7 +181,8 @@ pub async fn start(
     };
     let sealed = seal(&app, &flow);
     oauth::start_with(&app, Ok(t), (PROVIDER, true), &sealed, |uri, state| {
-        app.mastodon
+        app.connectors
+            .mastodon
             .authorize_url(&host, &client, uri, state, &challenge)
     })
     .await
@@ -222,7 +219,7 @@ async fn client_secret(app: &AppState, host: &str, client: &str) -> Result<Optio
 /// `GET /connect/mastodon/callback`: the server sends the browser here with `code` and
 /// `state`, or with `error` when the user said no.
 pub async fn callback(
-    Old(State(app)): Old<State<AppState>>,
+    State(app): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<Callback>,
 ) -> Response {
@@ -252,6 +249,7 @@ pub async fn callback(
     };
     let redirect = oauth::redirect_uri(&app, PROVIDER);
     let exchanged = app
+        .connectors
         .mastodon
         .exchange(&flow.h, (&flow.c, &secret), (&code, &flow.v), &redirect)
         .await;
@@ -278,7 +276,7 @@ pub async fn callback(
             return fail("mastodon_failed");
         }
     };
-    let me = match app.mastodon.verify(&flow.h, &token).await {
+    let me = match app.connectors.mastodon.verify(&flow.h, &token).await {
         Ok(me) => me,
         Err(e) => {
             log(&e, "profile");
@@ -365,7 +363,7 @@ pub async fn refresh_limits(app: &AppState) -> Result<u64, DbErr> {
     let read: Vec<(String, Result<Limits, mastodon::CheckError>)> =
         futures_util::stream::iter(hosts)
             .map(|host| async move {
-                let got = app.mastodon.instance(&host).await;
+                let got = app.connectors.mastodon.instance(&host).await;
                 (host, got)
             })
             .buffer_unordered(REFRESH_AT_ONCE)
