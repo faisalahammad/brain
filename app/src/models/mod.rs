@@ -1,10 +1,15 @@
-//! Tables as models. `inbox_reaction`, `magic_link`, `media_library_item`, `newsletter_subscriber`, `passkey_challenge`, `post_metric`, `post_page`, `queue_schedule`, `session`, `snippet`, `stored_passkey`, `testimonial` and `waitlist_signup` are Laravel models
+//! Tables as models. `automation`, `automation_run`, `feed`, `feed_item`, `inbox`, `inbox_reaction`, `magic_link`, `media_library_item`, `newsletter_subscriber`, `passkey_challenge`, `post_metric`, `post_page`, `queue_schedule`, `session`, `snippet`, `stored_passkey`, `task`, `testimonial` and `waitlist_signup` are Laravel models
 //! (`#[model]`, on the connection of `config::database`); the other modules are SeaORM entities that
 //! move one table at a time (decision 0051). A Laravel model is used from a handler (which runs in the
 //! application's context) or from work run with `AppState::within`, such as a scheduler round.
 use chrono::{DateTime, FixedOffset};
 use laravel::time::Timestamp;
 
+mod automation;
+mod automation_run;
+mod feed;
+mod feed_item;
+mod inbox;
 mod inbox_reaction;
 mod magic_link;
 mod media_library_item;
@@ -16,9 +21,15 @@ mod queue_schedule;
 mod session;
 mod snippet;
 mod stored_passkey;
+mod task;
 mod testimonial;
 mod waitlist_signup;
 
+pub use automation::Automation;
+pub use automation_run::AutomationRun;
+pub use feed::Feed;
+pub use feed_item::FeedItem;
+pub use inbox::Inbox;
 pub use inbox_reaction::InboxReaction;
 pub use magic_link::MagicLink;
 pub use media_library_item::MediaLibraryItem;
@@ -30,6 +41,7 @@ pub use queue_schedule::QueueSchedule;
 pub use session::Session;
 pub use snippet::Snippet;
 pub use stored_passkey::StoredPasskey;
+pub use task::Task;
 pub use testimonial::Testimonial;
 pub use waitlist_signup::WaitlistSignup;
 
@@ -45,21 +57,21 @@ pub fn chrono_of(at: Timestamp) -> DateTime<FixedOffset> {
         .fixed_offset()
 }
 
+/// A `chrono` time as the `Timestamp` a model takes.
+pub fn timestamp_of<Z: chrono::TimeZone>(at: DateTime<Z>) -> Timestamp {
+    Timestamp::from_nanosecond(i128::from(at.timestamp_nanos_opt().unwrap_or_default()))
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
 pub mod api_tokens;
-pub mod automation_runs;
-pub mod automations;
-pub mod feed_items;
-pub mod feeds;
 pub mod inbox_items;
 pub mod inbox_replies;
-pub mod inboxes;
 pub mod post_lists;
 pub mod post_targets;
 pub mod posts;
 pub mod social_account_social_set;
 pub mod social_accounts;
 pub mod social_sets;
-pub mod tasks;
 pub mod team_invitations;
 pub mod team_user;
 pub mod teams;
