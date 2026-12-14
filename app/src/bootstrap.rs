@@ -43,7 +43,7 @@ pub fn configure(state: AppState, config: &Config) -> ApplicationBuilder {
             config.database_idle_in_transaction_timeout.to_string(),
         )
         .with_services(move |app| {
-            app.instance(state.clone());
+            app.instance(state.detached());
         })
         // brain is reached by many names (Railway's health check, the private network, a self-hoster's
         // address): no host check, and it builds no absolute URL from the Host header.
@@ -168,6 +168,8 @@ pub async fn front(state: AppState, config: &Config) -> Result<Router, String> {
         .boot()
         .await
         .map_err(|e| format!("laravel did not boot: {e}"))?;
+    // The scheduler's rounds and the services called outside a request run in its scope.
+    let _ = state.laravel.set(laravel.clone());
     Ok(crate::http::middleware::wrap::wrap(
         compose(laravel.into_router(), state),
         config,

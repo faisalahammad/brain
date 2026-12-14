@@ -12,8 +12,9 @@ use chrono::{
 use chrono_tz::Tz;
 use schemars::JsonSchema;
 use sea_orm::{
-    sea_query::Expr, ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseTransaction, DbErr,
-    EntityTrait, IntoActiveModel, QueryFilter, TransactionTrait,
+    sea_query::Expr, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait,
+    DatabaseTransaction, DbBackend, DbErr, EntityTrait, IntoActiveModel, QueryFilter, Statement,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -21,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     http::handlers::posts::{live_posts, MAX_POSTS},
-    models::{posts, queue_schedules},
+    models::posts,
 };
 
 use crate::mail::post_mail;
@@ -156,10 +157,16 @@ fn on_clock(zone: Tz, local: NaiveDateTime) -> Option<DateTime<Utc>> {
 
 /// The set's queue time zone, UTC without one (or with one chrono-tz does not know).
 async fn zone(txn: &DatabaseTransaction, set: Uuid) -> Result<Tz, DbErr> {
-    let row = queue_schedules::Entity::find_by_id(set).one(txn).await?;
-    Ok(row
-        .and_then(|r| r.time_zone.parse().ok())
-        .unwrap_or(Tz::UTC))
+    // Plain SQL on the claim's transaction: the publish code that calls this takes only a
+    // database handle, so it has no application context for a model.
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT time_zone FROM queue_schedules WHERE social_set_id = $1",
+        [set.into()],
+    );
+    let row = txn.query_one_raw(stmt).await?;
+    let name: Option<String> = row.map(|r| r.try_get("", "time_zone")).transpose()?;
+    Ok(name.and_then(|n| n.parse().ok()).unwrap_or(Tz::UTC))
 }
 
 /// Makes the next copy of each post of `ids` that has a rule, and clears the rule. `txn` is the
