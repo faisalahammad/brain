@@ -29,7 +29,7 @@ use crate::http::requests::admin::{
 use crate::http::resources::admin::{
     AccountTotals, AdminEntry, AdminList, AdminShortLink, AdminTeam, AdminTeams, AdminUser,
     AdminUsers, AppExtra, AppFlag, Approval, CreditsGranted, ErrorTrackingChecked, InvitePreview,
-    Invited, Overview, PageReportRow, PageReports, ServerSetting, ServerSettingGroup,
+    Invited, Overview, PageReportRow, PageReports, Running, ServerSetting, ServerSettingGroup,
     ServerSettings, SetupState, SignupSettings, SocialApp, StorageChecked, TeamStorage,
     TestMailSent, WaitlistTotals,
 };
@@ -112,6 +112,26 @@ fn counts(row: &QueryResult, col: &str) -> Result<BTreeMap<String, i64>, DbErr> 
     serde_json::from_value(value).map_err(|e| DbErr::Custom(format!("{col}: {e}")))
 }
 
+/// The release this server runs, and, only while the update check is on, the newest one found.
+async fn running(app: &AppState) -> Result<Running, DbErr> {
+    let on = app.settings.update_check_on();
+    let found = if on {
+        crate::services::updates::stored(&app.db).await?
+    } else {
+        None
+    };
+    Ok(Running {
+        release: app.site.release.clone(),
+        commit: app.site.git_commit.clone(),
+        update_check: on,
+        update_available: found
+            .as_ref()
+            .is_some_and(|l| crate::services::updates::is_newer(&app.site.release, &l.tag)),
+        latest_checked_at: found.as_ref().map(|l| l.checked_at.fixed_offset()),
+        latest: found.map(|l| l.tag),
+    })
+}
+
 /// Totals for the console's first page. Counts only.
 #[utoipa::path(get, path = "/admin/overview", tag = "admin", security(("session" = [])),
     responses((status = 200, body = Overview), (status = 401, body = Error),
@@ -144,6 +164,7 @@ pub async fn overview(State(app): State<AppState>, _: Admin) -> Response {
                 signed_up: row.try_get("", "signed_up")?,
             },
             config_warnings: app.site.warnings.clone(),
+            running: running(&app).await?,
         })
     };
     match found.await {
