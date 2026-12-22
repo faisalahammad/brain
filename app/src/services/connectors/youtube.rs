@@ -206,7 +206,10 @@ fn refusal(status: StatusCode, body: &Value, step: &str) -> PostError {
         (_, "uploadLimitExceeded") => {
             failed("This channel reached YouTube's limit on uploads for now. Try again later.")
         }
-        _ => failed(format!("{step}: {}", reason(body, status))),
+        _ => failed(super::unsent(
+            format!("{step}: {}", reason(body, status)),
+            super::server_trouble(step, status),
+        )),
     }
 }
 
@@ -949,7 +952,7 @@ mod tests {
             PostError::Reconnect | PostError::Denied => panic!(),
         }
         match err(502, Value::Null) {
-            PostError::Failed(m) => assert_eq!(m, "Upload: HTTP 502"),
+            PostError::Failed(m) => assert_eq!(m, "Upload: HTTP 502. Nothing was posted."),
             PostError::Reconnect | PostError::Denied => panic!(),
         }
     }
