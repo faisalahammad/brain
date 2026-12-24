@@ -1,4 +1,4 @@
-//! LinkedIn comments in the inbox, and answering them, for automations. Everything here is behind
+//! LinkedIn comments in the inbox, and a person answering them. Everything here is behind
 //! a capability that stays off until LinkedIn has approved the Community Management API for the
 //! app and an account was connected with its Page scopes (`capability`):
 //! - `LINKEDIN_COMMUNITY_API=true` (`LinkedIn::community_api`) says the approval came;
@@ -8,25 +8,39 @@
 //!   (`meta.scopes`, what LinkedIn said it granted).
 //!
 //! Without all three the account shows `needs_approval`, `personal_profile` or `needs_scope`, no
-//! LinkedIn call is made, and an automation limited to it is refused when saved. Nothing connects a
-//! Page yet (that needs the same approval), so no account is ready today.
+//! LinkedIn call is made. Nothing connects a Page yet (that needs the same approval), so no
+//! account is ready today.
+//!
+//! LinkedIn's terms (read 2026-12-24) set what may happen to a member's comment, and the code
+//! keeps to them for every `linkedin` item:
+//! - no automation runs on it (`automations_of`, `automations::run`): the API terms forbid
+//!   automated posting, so a person writes and sends each reply;
+//! - its text is kept `KEEP_HOURS` and then deleted (`purge`). It is never in `inbox_items.text`,
+//!   only in `inbox_texts` (`keep_text`), which the database backup leaves out, and `fill` puts it
+//!   on the items a person is shown. The item stays, with the member's id and the link, which may
+//!   be kept: deleting it would let the next read store it again;
+//! - it is copied nowhere: no contact, AI call or example, testimonial, account export, mail or
+//!   chat message, or archive of a disconnected account.
 //!
 //! LinkedIn pushes nothing on the Development tier, so a ready Page is polled: the comments of its
 //! newest posts (`POSTS`, published through SocialReins in the last `POST_DAYS` days), one call
 //! each, every `POLL_MINUTES`. The Development tier allows 100 calls a day for a member and 500
 //! for the app, so a Page reads at most `READ_CALLS` a day and writes (replies, likes) up to
-//! `DAILY_CALLS`, counted in `meta.linkedin_inbox`. A first read stores what it finds as already
-//! automated. A failed round waits for the next interval and is never retried.
+//! `DAILY_CALLS`, counted in `meta.linkedin_inbox`. A failed round waits for the next interval and
+//! is never retried.
 use crate::database::{ConnectionTrait, DbBackend, DbErr, Statement, Value};
 use chrono::DateTime;
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 use crate::{
     models::{InboxItem, SocialAccount},
     state::AppState,
 };
-
-use crate::services::automations;
 
 use crate::services::connectors::{
     bluesky::{Author, InboxError, PostError},
@@ -44,6 +58,11 @@ const POST_DAYS: i64 = 14;
 /// the Development tier is 100).
 pub const READ_CALLS: i64 = 80;
 pub const DAILY_CALLS: i64 = 100;
+/// Hours a member's comment keeps its text. LinkedIn allows 48; the purge runs once an hour, and
+/// the rest is room for a round that fails or a server that is briefly down.
+pub const KEEP_HOURS: i64 = 46;
+/// When this process last ran `purge`.
+static PURGED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// What a LinkedIn account can do with comments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +75,8 @@ pub enum Capability {
     /// A Page connected without the comment scopes: connect it again.
     NeedsScope,
     Ready,
+    /// Comments can be read and answered by a person; an automation may not (`automations_of`).
+    NoAutomations,
 }
 
 impl Capability {
@@ -65,25 +86,30 @@ impl Capability {
             Self::PersonalProfile => "linkedin_personal_profile",
             Self::NeedsScope => "linkedin_needs_scope",
             Self::Ready => "ready",
+            Self::NoAutomations => "linkedin_no_automations",
         }
     }
 
     pub fn message(self) -> &'static str {
         match self {
             Self::NeedsApproval => {
-                "Comments and automations on LinkedIn need LinkedIn's approval of the \
+                "Comments on LinkedIn need LinkedIn's approval of the \
                  Community Management API for this app. Until it is granted, LinkedIn accounts \
                  publish only."
             }
             Self::PersonalProfile => {
                 "LinkedIn lets apps read comments on a Page's posts, not on a personal \
-                 profile's. Connect the Page to use automations."
+                 profile's. Connect the Page to answer them here."
             }
             Self::NeedsScope => {
                 "This Page was connected without the comment permissions. Connect it again and \
                  accept them."
             }
             Self::Ready => "",
+            Self::NoAutomations => {
+                "LinkedIn does not let apps answer comments automatically. Answer them yourself \
+                 in the inbox."
+            }
         }
     }
 }
@@ -115,6 +141,15 @@ pub fn capability_of(approved: bool, meta: &serde_json::Value) -> Capability {
     match PAGE_SCOPES.iter().all(|s| granted(s)) {
         true => Capability::Ready,
         false => Capability::NeedsScope,
+    }
+}
+
+/// What keeps automations off an account: what keeps its comments unread, else LinkedIn's terms.
+/// Never `Ready`.
+pub fn automations_of(approved: bool, meta: &serde_json::Value) -> Capability {
+    match capability_of(approved, meta) {
+        Capability::Ready => Capability::NoAutomations,
+        c => c,
     }
 }
 
@@ -252,8 +287,6 @@ async fn poll(app: &AppState, id: Uuid) -> Result<(), DbErr> {
     ) else {
         return Ok(());
     };
-    // Items found before the first round ended are history: no automation answers them.
-    let first = account.meta["linkedin_inbox"]["first_done"].as_bool() != Some(true);
     let posts: Vec<String> = app
         .db
         .query_all_raw(sql(
@@ -267,8 +300,6 @@ async fn poll(app: &AppState, id: Uuid) -> Result<(), DbErr> {
         .iter()
         .filter_map(|r| r.try_get("", "remote_id").ok())
         .collect();
-    let mut fresh = Vec::new();
-    let mut missed = false;
     for post in &posts {
         if !reserve(&app.db, id, READ_CALLS).await? {
             return Ok(());
@@ -283,7 +314,6 @@ async fn poll(app: &AppState, id: Uuid) -> Result<(), DbErr> {
                     crate::jobs::expiry::flag_reconnect(&app.db, id).await;
                     return Ok(());
                 }
-                missed = true;
                 continue;
             }
         };
@@ -294,33 +324,19 @@ async fn poll(app: &AppState, id: Uuid) -> Result<(), DbErr> {
             }
         }
         for c in comments.iter().filter(|c| c.actor != own) {
-            let Some(f) = fresh_of(post, c) else { continue };
-            if let Some(item) =
-                inbox::store_with(&app.db, &account, f, (true, first), app.billing.on()).await?
-            {
-                fresh.push(item);
-            }
+            let Some(mut f) = fresh_of(post, c) else {
+                continue;
+            };
+            let (words, remote) = (std::mem::take(&mut f.text), f.remote_id.clone());
+            // Stored as already automated, so the sweep never takes it.
+            inbox::store_with(&app.db, &account, f, (false, true), app.billing.on()).await?;
+            keep_text(&app.db, account.id, &remote, &words).await?;
         }
-    }
-    if first && !missed {
-        app.db
-            .execute_raw(sql(
-                "UPDATE social_accounts SET meta = meta || jsonb_build_object('linkedin_inbox', \
-                 COALESCE(meta->'linkedin_inbox', '{}'::jsonb) || '{\"first_done\": true}'::jsonb) \
-                 WHERE id = $1",
-                vec![id.into()],
-            ))
-            .await?;
     }
     // The text of the posts these comments sit under, once each. A failure costs the caption, not
     // the comment.
     if let Err(e) = captions(app, &account).await {
         tracing::warn!(error = %e, account = %id, "linkedin post captions not read");
-    }
-    for item in fresh {
-        if let Err(e) = automations::run(app, &account, &item).await {
-            tracing::error!(error = %e, "linkedin automation failed");
-        }
     }
     Ok(())
 }
@@ -364,6 +380,91 @@ pub async fn captions(app: &AppState, account: &SocialAccount) -> Result<usize, 
         }
     }
     Ok(read)
+}
+
+/// Keeps a comment's words for the hours they may be kept, counted from when its item was stored.
+/// Run at every read of the comment: it adds what a failed round left out, and nothing once the
+/// hours are over.
+async fn keep_text(
+    db: &impl ConnectionTrait,
+    account: Uuid,
+    remote: &str,
+    words: &str,
+) -> Result<(), DbErr> {
+    if words.is_empty() {
+        return Ok(());
+    }
+    db.execute_raw(sql(
+        "INSERT INTO inbox_texts (item_id, text, created_at) SELECT id, $3, created_at \
+         FROM inbox_items WHERE social_account_id = $1 AND remote_id = $2 \
+         AND created_at > now() - make_interval(hours => $4) ON CONFLICT (item_id) DO NOTHING",
+        vec![
+            account.into(),
+            remote.into(),
+            inbox::clip(words).into(),
+            (KEEP_HOURS as i32).into(),
+        ],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Puts the words still kept on the LinkedIn items of `items`, to show them to a person. Not for
+/// anything that stores or sends an item's text.
+pub async fn fill(db: &impl ConnectionTrait, items: &mut [InboxItem]) -> Result<(), DbErr> {
+    let ids: Vec<Uuid> = items
+        .iter()
+        .filter(|i| i.platform == "linkedin")
+        .map(|i| i.id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let rows = db
+        .query_all_raw(sql(
+            "SELECT item_id, text FROM inbox_texts WHERE item_id = ANY($1)",
+            vec![ids.into()],
+        ))
+        .await?;
+    let mut words = HashMap::new();
+    for r in &rows {
+        words.insert(
+            r.try_get::<Uuid>("", "item_id")?,
+            r.try_get::<String>("", "text")?,
+        );
+    }
+    for item in items {
+        if let Some(text) = words.remove(&item.id) {
+            item.text = text;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the words of members' comments stored more than `KEEP_HOURS` ago. How many.
+pub async fn purge(db: &impl ConnectionTrait) -> Result<u64, DbErr> {
+    let done = db
+        .execute_raw(sql(
+            "DELETE FROM inbox_texts WHERE created_at < now() - make_interval(hours => $1)",
+            vec![(KEEP_HOURS as i32).into()],
+        ))
+        .await?;
+    Ok(done.rows_affected())
+}
+
+/// `purge`, at most once an hour; a failed one is tried again next round. It does not ask for the
+/// capability: what was stored has to go when that is switched off too.
+pub async fn purge_due(app: &AppState) -> Result<(), DbErr> {
+    let ran = |t: &Mutex<Option<Instant>>| *t.lock().unwrap_or_else(|e| e.into_inner());
+    if ran(&PURGED).is_some_and(|t| t.elapsed() < Duration::from_secs(3600)) {
+        return Ok(());
+    }
+    let gone = purge(&app.db).await?;
+    *PURGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    if gone > 0 {
+        tracing::info!(gone, "linkedin comment texts past their hours deleted");
+    }
+    Ok(())
 }
 
 /// Reads the Pages that are due. Does nothing until the capability is on.
