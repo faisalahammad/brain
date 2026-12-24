@@ -6608,6 +6608,66 @@ mod teams {
                     .to_owned()
             }
 
+            /// `with_post`: one more platform for a post that is saved already.
+            #[tokio::test]
+            #[serial]
+            async fn a_new_post_joins_a_saved_one_as_another_version() {
+                let (s, db, _) = on_mock().await;
+                let (owner, team_id, _) = owner_with_account(&s, &db).await;
+                let set = default_set(&db, &team_id).await.to_string();
+                let create = |body: Value| {
+                    let (s, owner) = (&s, owner.clone());
+                    async move { req(s, Method::POST, "/v1/posts", &owner).json(&body).await }
+                };
+                let first = create(json!({"social_set_id": set, "platform": "bluesky",
+                    "body": "one", "scheduled_at": "2999-01-01T09:00:00Z"}))
+                .await;
+                assert_eq!(first.status_code(), 201, "{}", first.text());
+                let id = id_of(&first);
+                assert_eq!(first.json::<Value>()["group_id"], Value::Null);
+                let rule = req(&s, Method::PUT, &format!("/v1/posts/{id}/repeat"), &owner)
+                    .json(&json!({"every": "day", "interval": 1}))
+                    .await;
+                rule.assert_status_ok();
+
+                let beside = |platform: &str, with: &str| {
+                    json!({"social_set_id": set, "platform": platform, "body": "two",
+                        "scheduled_at": "2999-01-01T09:00:00Z", "with_post": with})
+                };
+                let second = create(beside("threads", &id)).await;
+                assert_eq!(second.status_code(), 201, "{}", second.text());
+                let second = second.json::<Value>();
+                let group = second["group_id"].as_str().unwrap().to_owned();
+                assert_eq!(second["repeat"], rule.json::<Value>()["repeat"], "{second}");
+                let path = format!("/v1/post-groups/{group}");
+                let g = req(&s, Method::GET, &path, &owner).await.json::<Value>();
+                assert_eq!(g["posts"].as_array().unwrap().len(), 2, "{g}");
+
+                // Each platform once, and only beside a post of this set that can still change.
+                for (body, code) in [
+                    (beside("threads", &id), "platform_in_group"),
+                    (beside("bluesky", &id), "platform_in_group"),
+                    (
+                        beside("mastodon", &uuid::Uuid::now_v7().to_string()),
+                        "invalid_with_post",
+                    ),
+                ] {
+                    let res = create(body).await;
+                    assert_eq!(res.status_code(), 422, "{}", res.text());
+                    assert_eq!(res.json::<Value>()["error"], code);
+                }
+                // A refusal keeps nothing, so a post that stood alone still does.
+                let alone = id_of(
+                    &create(json!({"social_set_id": set, "platform": "bluesky", "body": "x"}))
+                        .await,
+                );
+                let res = create(beside("bluesky", &alone)).await;
+                assert_eq!(res.status_code(), 422, "{}", res.text());
+                let path = format!("/v1/posts/{alone}");
+                let p = req(&s, Method::GET, &path, &owner).await.json::<Value>();
+                assert_eq!(p["group_id"], Value::Null, "{p}");
+            }
+
             #[tokio::test]
             #[serial]
             async fn post_groups_make_one_post_per_platform_or_nothing() {
@@ -46945,6 +47005,7 @@ mod teams {
                             "delete-post",
                             "delete-snippet",
                             "get-analytics",
+                            "get-best-times",
                             "get-list",
                             "get-post",
                             "get-post-group",
@@ -51996,6 +52057,14 @@ mod teams {
                     let ro = secret(make_token(&s, &cookie, ro).await);
                     let res = bearer(&s, Method::GET, path, &ro).await;
                     assert_eq!(res.json::<Value>()["posts"], 20);
+                    let ask = json!({"platform": "bluesky", "tz": "UTC", "account_id": theirs});
+                    let (err, v) = call(&s, &ro, "get-best-times", ask).await;
+                    assert!(!err, "{v}");
+                    assert_eq!(v["posts"], 0, "{v}");
+                    let (err, v) =
+                        call(&s, &ro, "get-best-times", json!({"platform": "bluesky"})).await;
+                    assert!(err);
+                    assert_eq!(v, json!({"error": "invalid_query"}));
                     let cm = json!({"name": "cm", "social_set_id": clients});
                     let cm = secret(make_token(&s, &cookie, cm).await);
                     let res = bearer(&s, Method::GET, path, &cm).await;
