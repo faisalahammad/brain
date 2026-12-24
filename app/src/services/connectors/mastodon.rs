@@ -216,7 +216,12 @@ fn refusal(status: StatusCode, body: &Value, step: &str) -> PostError {
         403 if msg.to_ascii_lowercase().contains("scope") => PostError::Denied,
         422 => failed(format!("{step}: the Mastodon server refused it: {msg}")),
         429 => failed(super::unsent(RATE_LIMITED.into(), true)),
-        _ => failed(format!("{step}: {msg}")),
+        _ => failed(super::answered(
+            format!("{step}: {msg}"),
+            step,
+            status,
+            false,
+        )),
     }
 }
 
@@ -557,7 +562,9 @@ impl Mastodon {
             .json(&body);
         let made = self.send(req, "Post").await?;
         let Some(id) = made["id"].as_str().filter(|i| valid_id(i)) else {
-            return Err(failed("Post: the server sent no status id."));
+            return Err(failed(super::in_doubt(
+                "Post: the server sent no status id.",
+            )));
         };
         let url = made["url"]
             .as_str()
@@ -848,7 +855,7 @@ mod tests {
         let PostError::Failed(msg) = r(500, Value::Null) else {
             panic!("a failure");
         };
-        assert_eq!(msg, "Post: HTTP 500");
+        assert_eq!(msg, super::super::in_doubt("Post: HTTP 500"));
         let PostError::Failed(msg) = r(403, json!({"error": "See https://x.example now"})) else {
             panic!("a failure");
         };
