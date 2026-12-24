@@ -1221,7 +1221,8 @@ feed posts without anyone looking. A set token sees and writes the feeds of its 
   twice. An item whose posts are all refused sets `last_error` and is tried again by the next
   check, 3 times in all, then given up.
 - A check that cannot read or parse the feed sets `last_error`; 10 such checks in a row set
-  `active` to `false`. `PUT` with `"active": true` switches it back on.
+  `active` to `false`. `PUT` with `"active": true` switches it back on. `PUT` with
+  `"active": false` on the same set and platforms works while an account of them is gone.
 
 ## Analytics
 
@@ -1292,10 +1293,12 @@ and `approval_at`.
   owners and admins make tokens and a token ends when its maker stops managing the team: its
   posts are `approved` with `approval_by` null. A draft has `approval: null`.
 - Every edit is a new version: a member's edit of an `approved` or `rejected` post puts it back
-  to `pending`, a manager's leaves it `approved`, and the note is cleared.
+  to `pending`, a manager's leaves it `approved`, and the note is cleared. A repeat rule is the
+  exception (see [Repeating posts](#repeating-posts)): it never moves a `rejected` post.
 - The scheduler skips a `scheduled` post that is `pending` or `rejected`. Once approved it goes
-  out on the next round, even when its time has passed. A member cannot publish one now either
-  (`403 approval_required`). An owner, admin or token that publishes a `pending` post now
+  out on the next round, even when its time has passed by up to an hour. Later than that a
+  `pending` post has gone back to `draft` with `approval: null`, and needs a new time. A member
+  cannot publish one now either (`403 approval_required`). An owner, admin or token that publishes a `pending` post now
   approves it by doing so.
 - A rejection is final until someone acts on it: a `rejected` post is never published, by the
   scheduler or by publish now (`403 approval_required` for anyone), whether or not the team
@@ -1305,16 +1308,18 @@ and `approval_at`.
   (at once when it has passed), and new saves set `approval: null`. `rejected` posts stay held.
   A post scheduled before the switch went on has `approval: null` and is never held.
 - Mail: a member's save into `pending` mails the team's owners and admins (never the author)
-  once per post, with the team, who wrote it, the post's number, the first line of its text and
+  once per round, with the team, who wrote it, the post's number, the first line of its text and
   a link. An approve or reject mails the author once (the note too), never the person who
   decided. Saving the same post again while it still waits sends nothing new, and neither does
-  deciding it again.
+  deciding it again. A new round starts when the post waits again after a decision, a manager's
+  save or its return to draft: it is mailed again, and so is the next decision. A repeat rule
+  that puts posts back to `pending`, and a repeat's copy that waits, are mailed the same way.
 
 ## Repeating posts
 
 A `scheduled` post may carry a rule in `repeat` (`PUT /v1/posts/{id}/repeat`, cleared with
-`DELETE`): `every` (`day`, `week` or `month`), `interval` (1 to 12), `until` (a UTC date, or
-`null`) and `remaining` (how many more copies will be made after this post, 1 to 100, or `null`).
+`DELETE`): `every` (`day`, `week` or `month`), `interval` (1 to 12), `until` (a date in the
+set's queue time zone, UTC without one, or `null`) and `remaining` (how many more copies will be made after this post, 1 to 100, or `null`).
 With both `null` it repeats until the rule is removed.
 
 - When the post is taken to publish, by the scheduler or by publish now, brain schedules the
@@ -1324,17 +1329,19 @@ With both `null` it repeats until the rule is removed.
 - The copy is a new post with the same set, platform, body, media, thread, first comment, cover,
   YouTube settings, author and `approval`. It is in no list and has no public page. Copies of
   the posts of one group share one new `group_id`.
-- Its time is the post's `scheduled_at` plus the interval: exact multiples of 24 hours or 7 days,
-  or the same day of the month and time in UTC, on the month's last day when the month is
-  shorter (January 31, February 28, March 31). A time already past is skipped, so a post held
-  back for a week yields one copy, not seven. Publish now counts from the time the post was
+- Its time is the post's `scheduled_at` plus the interval: that many days, weeks or months
+  on, at the same time of day in the set's queue time zone (UTC without one), so a daily
+  9:00 post stays at 9:00 when the clocks change. A month keeps the day of the month, or uses the
+  month's last day when it is shorter (January 31, February 28, March 31). A time already
+  past is skipped, so a post held back for a week yields one copy, not seven. Publish now counts from the time the post was
   scheduled at, not from now.
 - The copy carries the rule with `remaining` one lower, and the copy of a post with
   `remaining: 1` carries no rule: `remaining: N` makes N copies in all. No copy is made when the
   next time is after the end of `until`, or when the team has 2000 posts that still need something done.
 - A copy that cannot be made is logged and ends the series; the post itself still publishes.
-- Setting or clearing a rule covers the other `scheduled` posts of the post's group and is an
-  edit: while the team requires approval, a member's puts those posts back to `pending`.
+- Setting or clearing a rule covers the other `scheduled` posts of the post's group. Setting one
+  is an edit: while the team requires approval, a member's puts those posts back to `pending`,
+  but a `rejected` post stays rejected, note and all. Clearing one leaves `approval` as it is.
 - An edit (`PUT /v1/posts/{id}`) keeps the rule, unless it makes the post a draft or a TikTok
   post. TikTok posts never repeat: TikTok needs a person to confirm every post.
 - At most 200 posts with a rule per team.

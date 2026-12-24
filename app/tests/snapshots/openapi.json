@@ -7857,7 +7857,7 @@
         "tags": [
           "feeds"
         ],
-        "summary": "Replaces a feed (owner, admin or a full token): the fields of `POST /feeds`, checked the same\nway, and `active`. A new `url` is read once like a new feed's, and what it holds now is\nnever posted. Switching `active` back on starts the count of failed checks again.",
+        "summary": "Replaces a feed (owner, admin or a full token): the fields of `POST /feeds`, checked the same\nway, and `active`. A new `url` is read once like a new feed's, and what it holds now is\nnever posted. Switching `active` back on starts the count of failed checks again; a feed can be\nswitched off while an account of its platforms is gone.",
         "operationId": "update",
         "parameters": [
           {
@@ -11426,8 +11426,7 @@
             "description": "`next_cursor` of the previous page.",
             "required": false,
             "schema": {
-              "type": "string",
-              "format": "uuid"
+              "type": "string"
             }
           },
           {
@@ -13502,7 +13501,7 @@
         "tags": [
           "posts"
         ],
-        "summary": "Approves a `scheduled` post that is `pending`, `rejected` or already `approved`, with an\noptional `{\"note\"}` (trimmed, at most 500 characters, else `422 invalid_note`); it goes out\non the next tick, even when its time has passed. Owners and admins only (`403 forbidden`); an\nAPI token acts as an admin, with `approval_by` null. Any other post is `409\nnot_awaiting_approval`.",
+        "summary": "Approves a `scheduled` post that is `pending`, `rejected` or already `approved`, with an\noptional `{\"note\"}` (trimmed, at most 500 characters, else `422 invalid_note`); it goes out\non the next tick, even when its time has passed by up to an hour (a later one has gone back to\n`draft`). Owners and admins only (`403 forbidden`); an API token acts as an admin, with\n`approval_by` null. Any other post is `409 not_awaiting_approval`.",
         "operationId": "approve",
         "parameters": [
           {
@@ -14220,8 +14219,8 @@
         "tags": [
           "posts"
         ],
-        "summary": "Makes a `scheduled` post repeat: when it is taken to publish (by the scheduler or publish\nnow), the next copy is scheduled `interval` days, weeks or months later (a month keeps the\nday of the month and the time in UTC, or uses the month's last day; a time already past is\nskipped), carrying the rule with `remaining` one lower, and this post's rule is cleared. A\npost with `remaining: 1` yields its last copy, which has no rule, so `remaining: N` makes N\ncopies in all. No copy is made once the next time is after `until`. The copy has the post's\nset, platform, content and `approval`, is in no list and has no public page; copies of one\ngroup share a new `group_id`.",
-        "description": "The rule is set on every other `scheduled` post of the post's group too. Any member may set\nit; it counts as an edit, so a member's puts the posts back to `approval: \"pending\"` while\nthe team requires approval. `409 not_scheduled` for a post that is not `scheduled`, `422\nrepeat_not_supported` for a TikTok post (TikTok needs a person to confirm every post), `422\n{\"error\":\"invalid_repeat\",\"field\"}` for a value out of range, `422 too_many_repeats` over 200\nposts with a rule per team.",
+        "summary": "Makes a `scheduled` post repeat: when it is taken to publish (by the scheduler or publish now),\nthe next copy is scheduled `interval` days, weeks or months later (a month keeps the day of the\nmonth, or uses the month's last day; every step keeps the time of day in the set's queue time\nzone, UTC without one; a time already past is skipped), carrying the rule with `remaining` one\nlower, and this post's rule is cleared. A post with `remaining: 1` yields its last copy, which\nhas no rule, so `remaining: N` makes N copies in all. No copy is made once the next time is\nafter `until`. The copy has the post's set, platform, content and `approval`, is in no list and\nhas no public page; copies of one group share a new `group_id`.",
+        "description": "The rule is set on every other `scheduled` post of the post's group too. Any member may set it;\nit counts as an edit, so a member's puts the posts back to `approval: \"pending\"` while the team\nrequires approval, but a `rejected` post stays rejected. `409 not_scheduled` for a post that is\nnot `scheduled`, `422 repeat_not_supported` for a TikTok post (TikTok needs a person to confirm\nevery post), `422 {\"error\":\"invalid_repeat\",\"field\"}` for a value out of range, `422\ntoo_many_repeats` over 200 posts with a rule per team.",
         "operationId": "put_repeat",
         "parameters": [
           {
@@ -14325,7 +14324,7 @@
         "tags": [
           "posts"
         ],
-        "summary": "Clears the repeat rule of a `scheduled` post and of the other `scheduled` posts of its\ngroup; an edit like setting one. `409 not_scheduled` for any other post.",
+        "summary": "Clears the repeat rule of a `scheduled` post and of the other `scheduled` posts of its\ngroup. Their `approval` stays as it is. `409 not_scheduled` for any other post.",
         "operationId": "delete_repeat",
         "parameters": [
           {
@@ -15899,20 +15898,6 @@
         ],
         "summary": "Makes a link. Any member (a read-only or set-scoped token is refused). `422 invalid_link`\nnames the bad `field`, `invalid_posts` is a post that is not a draft or scheduled post of the\nteam, `too_many_links` is 50 open links, `429` is 30 new links an hour. The answer carries the\ntoken, once.",
         "operationId": "create",
-        "parameters": [
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "description": "With an API token: 1 to 255 printable ASCII characters. Sent again for 30 days, the same key replays the first answer (`Idempotent-Replayed: true`) when the method, path and request body are byte for byte the same (the raw bytes, not the parsed JSON: another key order or whitespace is a different body), else `422 idempotency_key_reused`; `409 idempotency_in_progress` while the first request still runs. The token's team shares keys, a set token's keys are its own set's. 5xx and 429 answers are not stored, so a retry runs again. A route whose answer carries a secret (`POST /api-tokens`, `PUT /team/webhook`) ignores the header and is never stored. Lost the response? `GET /idempotency/{key}` says what the key made",
-            "required": false,
-            "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -20104,7 +20089,7 @@
           "webhooks"
         ],
         "summary": "Sets the webhook URL. A new webhook gets a signing secret, answered once (`201`); a change\nkeeps the secret (`200`). Owners and admins, with a sign-in from the last 10 minutes (else\n`403 reauth_required`).",
-        "description": "Events, each a JSON `POST` `{id, type, created_at, data}` with `SocialReins-Signature:\nt=<unix seconds>,v1=<hex HMAC-SHA256 of \"<t>.<raw body>\" keyed by the whole secret>`,\n`SocialReins-Event` and `SocialReins-Delivery` headers; a 2xx is delivery, anything else is\nretried after 1 and 5 minutes, 30 minutes, 2, 6, 12 and 24 hours, then dropped:\n\n- `post.target.published`, `post.target.failed`, `post.target.deleted`: one per target,\n  event and try, when that account's target reaches the status (a take down is\n  `deleted`). `data`: `post_id`, `post_number`, `group_id` (null for a single post), `target_id`,\n  `social_account_id`, `platform`, `status`, `remote_url`, `error`. A post that settles as\n  `published` can still hold failed targets, so read each target's event, and `failed` is\n  not final: a retry (`POST /posts/{id}/retry`) can end in `published`, and a target that\n  fails again sends `failed` again.\n- `ping`: only from `POST /team/webhook/test`, with an empty `data`.\n\nDelivery order is not guaranteed, so use `created_at`.",
+        "description": "Events, each a JSON `POST` `{id, type, created_at, data}` with `SocialReins-Signature:\nt=<unix seconds>,v1=<hex HMAC-SHA256 of \"<t>.<raw body>\" keyed by the whole secret>`,\n`SocialReins-Event` and `SocialReins-Delivery` headers; a 2xx is delivery, anything else is\nretried after 1 and 5 minutes, 30 minutes, 2, 6, 12 and 24 hours, then dropped:\n\n- `post.target.publishing`, `post.target.published`, `post.target.failed`,\n  `post.target.deleted`: one per target, event and try, when that account's target reaches the\n  status (`publishing` when its publish starts, `deleted` for a take down). `data`: `post_id`,\n  `post_number`, `group_id` (null for a single post), `target_id`, `social_account_id`,\n  `platform`, `status`, `remote_url`, `error`. A post that settles as `published` can still hold\n  failed targets, so read each target's event, and `failed` is not final: a retry (`POST\n  /posts/{id}/retry`) can end in `published`, and a target that fails again sends `failed`\n  again.\n- `ping`: only from `POST /team/webhook/test`, with an empty `data`.\n\nDelivery order is not guaranteed, so use `created_at`.",
         "operationId": "set",
         "requestBody": {
           "content": {
@@ -26923,7 +26908,6 @@
               "string",
               "null"
             ],
-            "format": "uuid",
             "description": "Pass as `cursor` for the next page; `null` on the last."
           }
         }

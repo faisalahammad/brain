@@ -15571,6 +15571,171 @@ mod teams {
                     assert_eq!(mail_for(&seen.lock().unwrap(), &owner).len(), 2);
                 }
 
+                /// A post that waits again after a decision, or after a manager's own save, is
+                /// mailed about again, and so is the next decision, with its own note.
+                #[tokio::test]
+                #[serial]
+                async fn each_round_of_an_approval_is_mailed() {
+                    use super::schedule_rules::{mail_for, mail_to_fake};
+                    let (s, db, state) = on_mock().await;
+                    let (state, seen) = mail_to_fake(&state).await;
+                    let t = team(&s, &db, true).await;
+                    quiet(&db).await;
+                    let owner = email_of(&db, &t.team_id, "owner").await;
+                    let member = email_of(&db, &t.team_id, "member").await;
+                    let id = scheduled(&s, &t.member, &t.set, &soon()).await;
+                    let post = format!("posts/{id}");
+                    let path = format!("/v1/{post}");
+                    for (n, note) in [(1, "Say less"), (2, "Still too long")] {
+                        publish::tick(&state).await.unwrap();
+                        let asked = mail_for(&seen.lock().unwrap(), &owner);
+                        assert_eq!(asked.len(), n, "{asked:?}");
+                        // Rejecting twice is one decision.
+                        for _ in 0..2 {
+                            decide(&s, &t.owner, &post, "reject")
+                                .json(&json!({"note": note}))
+                                .await
+                                .assert_status_ok();
+                        }
+                        publish::tick(&state).await.unwrap();
+                        let told = mail_for(&seen.lock().unwrap(), &member);
+                        assert_eq!(told.len(), n, "{told:?}");
+                        assert!(told[n - 1].1.contains(note), "{told:?}");
+                        // Saved twice while it waits: one request.
+                        for _ in 0..2 {
+                            req(&s, Method::PUT, &path, &t.member)
+                                .json(&input(&t.set, "edited", Some(&soon())))
+                                .await
+                                .assert_status_ok();
+                        }
+                    }
+                    publish::tick(&state).await.unwrap();
+                    assert_eq!(mail_for(&seen.lock().unwrap(), &owner).len(), 3);
+                    // An admin's save approves it without a decision; the member's next asks.
+                    for cookie in [&t.admin, &t.member] {
+                        req(&s, Method::PUT, &path, cookie)
+                            .json(&input(&t.set, "again", Some(&soon())))
+                            .await
+                            .assert_status_ok();
+                    }
+                    publish::tick(&state).await.unwrap();
+                    assert_eq!(mail_for(&seen.lock().unwrap(), &owner).len(), 4);
+                    assert_eq!(mail_for(&seen.lock().unwrap(), &member).len(), 2);
+                }
+
+                #[tokio::test]
+                #[serial]
+                async fn a_repeat_rule_never_releases_a_rejected_post() {
+                    let (s, db, _) = on_mock().await;
+                    let t = team(&s, &db, true).await;
+                    let id = scheduled(&s, &t.member, &t.set, &soon()).await;
+                    let mate = scheduled(&s, &t.member, &t.set, &soon()).await;
+                    let group = uuid::Uuid::now_v7();
+                    db.execute_unprepared(&format!(
+                        "UPDATE posts SET group_id = '{group}' WHERE id IN ('{id}', '{mate}')"
+                    ))
+                    .await
+                    .unwrap();
+                    decide(&s, &t.admin, &format!("posts/{id}"), "reject")
+                        .json(&json!({"note": "Wrong price"}))
+                        .await
+                        .assert_status_ok();
+                    let path = format!("/v1/posts/{id}/repeat");
+                    let rule = json!({"every": "day", "interval": 1});
+                    // Taking a rule off leaves every approval of the group as it is.
+                    req(&s, Method::DELETE, &path, &t.owner)
+                        .await
+                        .assert_status_ok();
+                    let p = get_post(&s, &t.member, &mate).await;
+                    assert_eq!(p["approval"], "pending", "{p}");
+                    // Setting one approves or asks for the others, never the rejected post.
+                    for (cookie, others) in [(&t.member, "pending"), (&t.owner, "approved")] {
+                        req(&s, Method::PUT, &path, cookie)
+                            .json(&rule)
+                            .await
+                            .assert_status_ok();
+                        let p = get_post(&s, &t.member, &id).await;
+                        assert_eq!(p["approval"], "rejected", "{p}");
+                        assert_eq!(p["approval_note"], "Wrong price", "{p}");
+                        assert_eq!(p["approval_by"], t.admin_id.as_str(), "{p}");
+                        assert!(p["approval_at"].is_string(), "{p}");
+                        assert!(p["repeat"].is_object(), "{p}");
+                        let p = get_post(&s, &t.member, &mate).await;
+                        assert_eq!(p["approval"], others, "{p}");
+                    }
+                    // With the switch off too.
+                    require(&s, &t.owner, false).await;
+                    for method in [Method::PUT, Method::DELETE] {
+                        req(&s, method, &path, &t.member)
+                            .json(&rule)
+                            .await
+                            .assert_status_ok();
+                        let p = get_post(&s, &t.member, &id).await;
+                        assert_eq!(p["approval"], "rejected", "{p}");
+                    }
+                }
+
+                /// A rule that makes an approved post wait, the copy that waits after it, and a late
+                /// post scheduled again each ask the owners.
+                #[tokio::test]
+                #[serial]
+                async fn a_post_a_rule_puts_on_hold_is_asked_about() {
+                    use super::schedule_rules::{mail_for, mail_to_fake};
+                    let (s, db, state) = on_mock().await;
+                    let (state, seen) = mail_to_fake(&state).await;
+                    let t = team(&s, &db, true).await;
+                    quiet(&db).await;
+                    let owner = email_of(&db, &t.team_id, "owner").await;
+                    let asked = || {
+                        mail_for(&seen.lock().unwrap(), &owner)
+                            .iter()
+                            .filter(|(subject, _)| subject.ends_with("is waiting for approval"))
+                            .count()
+                    };
+                    let id = scheduled(&s, &t.admin, &t.set, &soon()).await;
+                    publish::tick(&state).await.unwrap();
+                    assert_eq!(asked(), 0, "an admin's own post is approved");
+                    let path = format!("/v1/posts/{id}");
+                    for _ in 0..2 {
+                        let res = req(&s, Method::PUT, &format!("{path}/repeat"), &t.member)
+                            .json(&json!({"every": "day", "interval": 1}))
+                            .await;
+                        assert_eq!(res.json::<Value>()["approval"], "pending");
+                    }
+                    publish::tick(&state).await.unwrap();
+                    assert_eq!(asked(), 1);
+
+                    // Nobody answered: it is a draft again, which has no approval, and its copy
+                    // waits and is asked about.
+                    db.execute_unprepared(&format!(
+                        "UPDATE posts SET scheduled_at = now() - interval '2 hours' \
+                         WHERE id = '{id}'"
+                    ))
+                    .await
+                    .unwrap();
+                    for _ in 0..2 {
+                        publish::tick(&state).await.unwrap();
+                    }
+                    let p = get_post(&s, &t.member, &id).await;
+                    assert_eq!(p["status"], "draft", "{p}");
+                    assert_eq!(p["approval"], Value::Null, "{p}");
+                    none_given(&p);
+                    let copies = req(&s, Method::GET, "/v1/posts?repeat=true", &t.member)
+                        .await
+                        .json::<Vec<Value>>();
+                    assert_eq!(copies.len(), 1, "{copies:?}");
+                    assert_eq!(copies[0]["approval"], "pending", "{copies:?}");
+                    assert_eq!(asked(), 2);
+
+                    // Scheduled again, the draft asks again.
+                    req(&s, Method::PUT, &path, &t.member)
+                        .json(&input(&t.set, "hi", Some(&soon())))
+                        .await
+                        .assert_status_ok();
+                    publish::tick(&state).await.unwrap();
+                    assert_eq!(asked(), 3);
+                }
+
                 /// Someone who left the team is not told what became of the post they wrote.
                 #[tokio::test]
                 #[serial]
@@ -16365,6 +16530,35 @@ mod teams {
                     assert_eq!(after["client_review"]["decision"], "approved");
                 }
 
+                /// Publish now changes the time and nothing the client judged.
+                #[tokio::test]
+                #[serial]
+                async fn publish_now_keeps_the_clients_answer() {
+                    let (s, db, _) = on_mock().await;
+                    let t = team(&s, &db).await;
+                    let a = draft(&s, &t, "one").await;
+                    let (id, token) = link(&s, &t.member, &[&a]).await;
+                    let (item, version) = first(&s, &token).await;
+                    answer(
+                        &s,
+                        &token,
+                        &item,
+                        json!({"decision": "approved", "version": version}),
+                    )
+                    .await
+                    .assert_status_ok();
+                    let path = format!("/v1/posts/{a}/publish");
+                    let res = req(&s, Method::POST, &path, &t.member).await;
+                    assert_eq!(res.status_code(), 202, "{}", res.text());
+                    let p = settled(&s, &t.owner, &a).await;
+                    assert_eq!(p["status"], "published", "{p}");
+                    assert_eq!(p["client_review"]["decision"], "approved", "{p}");
+                    let path = format!("/v1/review-links/{id}");
+                    let detail = req(&s, Method::GET, &path, &t.member).await.json::<Value>();
+                    assert_eq!(detail["approved"], 1, "{detail}");
+                    assert_eq!(detail["items"][0]["stale"], false, "{detail}");
+                }
+
                 #[tokio::test]
                 #[serial]
                 async fn a_post_that_left_review_is_closed_and_answers_are_capped() {
@@ -17007,7 +17201,7 @@ mod teams {
                     assert_eq!(p["approval"], "approved", "{p}");
                     let by = p["approval_by"].clone();
 
-                    // A member's rule, and a member's removal of it, ask again.
+                    // A member's rule asks again; taking one off asks nothing.
                     let res = repeat(&s, &member, &id, daily()).await;
                     assert_eq!(res.status_code(), 200, "{}", res.text());
                     let p = res.json::<Value>();
@@ -17019,7 +17213,9 @@ mod teams {
                         .assert_status_ok();
                     let path = format!("/v1/posts/{id}/repeat");
                     let res = req(&s, Method::DELETE, &path, &member).await;
-                    assert_eq!(res.json::<Value>()["approval"], "pending");
+                    let p = res.json::<Value>();
+                    assert_eq!(p["approval"], "approved", "{p}");
+                    assert_eq!(p["approval_by"], by);
                     // A manager's leaves it approved.
                     let res = repeat(&s, &owner, &id, daily()).await;
                     let p = res.json::<Value>();
@@ -47093,6 +47289,40 @@ mod teams {
                     res.json::<Value>()["lists"].clone()
                 }
 
+                /// A PATCH that waits for another one keeps what that one wrote.
+                #[tokio::test]
+                #[serial]
+                async fn two_edits_of_a_list_at_once_both_stay() {
+                    use app::database::TransactionTrait;
+                    let (s, db) = on_mock(120).await;
+                    let (_, _, _, team, _) = setup(&s, &db).await;
+                    let list = new_list(&s, &team, json!({"name": "Launch"})).await;
+                    let other = db.begin().await.unwrap();
+                    other
+                        .execute_unprepared(&format!(
+                            "UPDATE post_lists SET privacy = 'private' WHERE id = '{list}'"
+                        ))
+                        .await
+                        .unwrap();
+                    let path = format!("/v1/lists/{list}");
+                    let (res, ()) = tokio::join!(
+                        async {
+                            bearer(&s, Method::PATCH, &path, &team)
+                                .json(&json!({"name": "Spring"}))
+                                .await
+                        },
+                        async {
+                            // Time enough for the PATCH to read the list and wait on its row.
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            other.commit().await.unwrap();
+                        }
+                    );
+                    assert_eq!(res.status_code(), 200, "{}", res.text());
+                    let l = res.json::<Value>();
+                    assert_eq!(l["name"], "Spring", "{l}");
+                    assert_eq!(l["privacy"], "private", "{l}");
+                }
+
                 #[tokio::test]
                 #[serial]
                 async fn a_list_is_addressed_by_its_number_or_its_uuid() {
@@ -48140,6 +48370,19 @@ mod teams {
                         assert_eq!(res.status_code(), 422, "{q}");
                         res.assert_json(&json!({"error": "invalid_query"}));
                     }
+
+                    // The last item of a page is removed before the next page is read.
+                    let next = first["next_cursor"].as_str().unwrap();
+                    let gone = first["items"][1]["id"].as_str().unwrap();
+                    let path = format!("/v1/media-library/{gone}");
+                    let res = req(&s, Method::DELETE, &path, &owner).await;
+                    assert_eq!(res.status_code(), 204);
+                    let second = page(&s, &owner, &format!("?limit=2&cursor={next}")).await;
+                    assert_eq!(names(&second), ["a_b", "500 off"]);
+                    // A cursor from before, an item's id, still works.
+                    let old = first["items"][0]["id"].as_str().unwrap();
+                    let second = page(&s, &owner, &format!("?limit=2&cursor={old}")).await;
+                    assert_eq!(names(&second), ["a_b", "500 off"]);
                 }
 
                 #[tokio::test]
@@ -49789,6 +50032,66 @@ mod teams {
                     let f = check(&s, &db, &owner, &id).await;
                     assert_eq!(f["last_error"], Value::Null, "given up after three tries");
                     assert!(posts(&s, &owner).await.is_empty());
+                }
+
+                #[tokio::test]
+                #[serial]
+                async fn an_unchanged_feed_clears_the_reason_of_a_failed_check() {
+                    let (s, db, _, blog) = on_blog().await;
+                    let (owner, team_id, _) = owner_with_account(&s, &db).await;
+                    let set = default_set(&db, &team_id).await.to_string();
+                    blog.put("a", rss(&[("1", "One", "")]));
+                    let id = added(&s, &owner, input(&blog.url("a"), &set, "draft")).await;
+                    // Read once, so the feed's `ETag` is kept and the next checks answer `304`.
+                    check(&s, &db, &owner, &id).await;
+                    for (failures, kept) in [(1, Value::Null), (0, json!("a note"))] {
+                        sql(
+                            &db,
+                            format!(
+                                "UPDATE feeds SET failures = {failures}, last_error = 'a note' \
+                                 WHERE id = '{id}' AND etag IS NOT NULL"
+                            ),
+                        )
+                        .await;
+                        let f = check(&s, &db, &owner, &id).await;
+                        assert_eq!(f["last_error"], kept, "{failures} failures");
+                    }
+                }
+
+                #[tokio::test]
+                #[serial]
+                async fn a_feed_whose_account_is_gone_can_be_switched_off() {
+                    let (s, db, _, blog) = on_blog().await;
+                    let (owner, team_id, _) = owner_with_account(&s, &db).await;
+                    let set = default_set(&db, &team_id).await.to_string();
+                    blog.put("a", rss(&[]));
+                    let mut body = input(&blog.url("a"), &set, "draft");
+                    let id = added(&s, &owner, body.clone()).await;
+                    sql(
+                        &db,
+                        format!(
+                            "DELETE FROM social_account_social_set WHERE social_set_id = '{set}'"
+                        ),
+                    )
+                    .await;
+                    let path = format!("/v1/feeds/{id}");
+                    let refused = json!({"error": "invalid_feed", "field": "platforms"});
+                    body["active"] = json!(false);
+                    // Other platforms are checked, and so is a feed that stays on.
+                    let mut moved = body.clone();
+                    moved["platforms"] = json!(["x"]);
+                    let mut on = body.clone();
+                    on["active"] = json!(true);
+                    for bad in [&moved, &on] {
+                        let res = req(&s, Method::PUT, &path, &owner).json(bad).await;
+                        assert_eq!(res.status_code(), 422, "{bad}: {}", res.text());
+                        res.assert_json(&refused);
+                    }
+                    let res = req(&s, Method::PUT, &path, &owner).json(&body).await;
+                    assert_eq!(res.status_code(), 200, "{}", res.text());
+                    assert_eq!(res.json::<Value>()["active"], false);
+                    let res = req(&s, Method::PUT, &path, &owner).json(&on).await;
+                    assert_eq!(res.status_code(), 422, "{}", res.text());
                 }
 
                 #[tokio::test]
