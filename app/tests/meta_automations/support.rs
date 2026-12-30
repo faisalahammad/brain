@@ -31,6 +31,12 @@ pub const WEB: &str = "http://localhost:3000";
 #[derive(Default)]
 pub struct Mock {
     pub mode: AtomicU8,
+    /// Requests whose path or body holds one of these are not answered until it is taken out.
+    pub hang: Mutex<Vec<String>>,
+    /// POSTs whose body holds one of these are refused, as `mode` 2 does for all.
+    pub refuse: Mutex<Vec<String>>,
+    /// The POSTs that had to wait for `hang`.
+    pub hung: AtomicUsize,
     /// (path, form body) of every POST taken, oldest first.
     pub posts: Mutex<Vec<(String, String)>>,
     /// What the mock AI model answers, and how many times it was asked.
@@ -60,6 +66,14 @@ impl Mock {
 }
 
 async fn handler(State(m): State<Arc<Mock>>, method: Method, uri: Uri, body: Bytes) -> Response {
+    let asked = format!("{} {}", uri.path(), String::from_utf8_lossy(&body));
+    let hangs = || m.hang.lock().unwrap().iter().any(|h| asked.contains(h));
+    if method == Method::POST && hangs() {
+        m.hung.fetch_add(1, Ordering::SeqCst);
+    }
+    while hangs() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     if method != Method::POST {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -91,6 +105,9 @@ async fn handler(State(m): State<Arc<Mock>>, method: Method, uri: Uri, body: Byt
         let body = json!({"error": {"message": "mock refusal", "code": code}});
         (StatusCode::BAD_REQUEST, Json(body)).into_response()
     };
+    if m.refuse.lock().unwrap().iter().any(|r| asked.contains(r)) {
+        return refused(200);
+    }
     match m.mode.load(Ordering::SeqCst) {
         1 => refused(613),
         2 => refused(200),
