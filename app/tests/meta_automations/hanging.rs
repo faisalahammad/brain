@@ -263,3 +263,39 @@ async fn only_a_run_that_is_answering_now_holds_the_ai_reply_and_not_for_good() 
         assert_eq!(e.mock.to("/comments").len(), 1, "{case}");
     }
 }
+
+/// A flow that goes on from its person's answer is at work on the comment it started from: an AI
+/// reply not decided yet waits for it, and leaves the comment to the flow once it is done.
+#[tokio::test]
+#[serial]
+async fn a_flow_going_on_from_an_answer_holds_the_ai_reply_and_not_for_good() {
+    let (e, _, ai) = answered_by_both(json!([{"type": "like_comment"}])).await;
+    let flow = e
+        .automation(json!({"name": "Guide", "trigger": "comment_received",
+            "steps": [{"type": "send_dm", "text": "Want it?"},
+                      {"type": "wait_for_reply", "minutes": 60},
+                      {"type": "send_dm", "text": "Here it is"}]}))
+        .await;
+    let person = digits();
+    let item = e.item("comment", &person, "the guide?", 0).await.id;
+    assert_eq!(e.run(&flow, item).await.unwrap().0, "waiting");
+    // As if brain had died before it came to the AI reply: the sweep takes the comment again.
+    e.sql(&format!(
+        "DELETE FROM automation_runs WHERE automation_id = '{ai}'; UPDATE inbox_items \
+         SET automated_at = NULL, created_at = now() - interval '5 minutes' WHERE id = '{item}'"
+    ))
+    .await;
+    e.mock.hang.lock().unwrap().push("Here+it+is".into());
+    e.item("dm", &person, "yes", 0).await;
+    e.hanging(1).await;
+    automations::sweep(&e.state).await.unwrap();
+    assert!(e.run(&ai, item).await.is_none(), "not decided yet");
+    e.mock.hang.lock().unwrap().clear();
+    e.answers_done().await;
+    assert_eq!(e.run(&flow, item).await.unwrap().0, "sent");
+    automations::sweep(&e.state).await.unwrap();
+    let why = e.run(&ai, item).await.unwrap().1;
+    assert_eq!(why.as_deref(), Some("handled"));
+    assert_eq!(e.mock.to("/messages").len(), 2);
+    assert_eq!(e.mock.to("/comments").len(), 0, "no second answer");
+}

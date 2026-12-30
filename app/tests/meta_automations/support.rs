@@ -484,6 +484,46 @@ impl Env {
             .expect("a new item")
     }
 
+    /// Waits until no flow of the team has an answer it did not go on from yet.
+    pub async fn answers_done(&self) {
+        let sql = format!(
+            "SELECT count(*) AS n FROM automation_runs WHERE team_id = '{}' AND \
+             reply_item_id IS NOT NULL AND (status = 'running' OR \
+             (status = 'waiting' AND awaiting_reply))",
+            self.team
+        );
+        for _ in 0..500 {
+            if self.count(&sql).await == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("a flow did not go on from its answer");
+    }
+
+    /// Waits until `n` POSTs have come that hang.
+    pub async fn hanging(&self, n: usize) {
+        for _ in 0..500 {
+            if self.mock.hung.load(Ordering::SeqCst) >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("nothing hangs");
+    }
+
+    /// Waits until the mock took `n` messages, and gives them.
+    pub async fn messages(&self, n: usize) -> Vec<String> {
+        for _ in 0..500 {
+            let sent = self.mock.to("/messages");
+            if sent.len() >= n {
+                return sent;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("not {n} messages: {:?}", self.mock.to("/messages"));
+    }
+
     /// Hits in the last day of a rate limit bucket.
     pub async fn count_hits(&self, bucket: &str) -> i64 {
         let sql = format!(
