@@ -2568,9 +2568,9 @@ async fn publish_post_in_scope(app: &AppState, id: Uuid) -> Result<(), DbErr> {
 }
 
 /// Whether a post's targets hold files in memory while they wait for the platform (`load`,
-/// `load_cover`): an image, a GIF or a PDF brain uploads itself, or a cover set after the
-/// publish. Such a post keeps its team's place until it ends, so a team's waiting posts never
-/// fill the memory. A video is read a piece at a time and is not kept.
+/// `load_cover`): an image or a GIF brain uploads itself, or a cover set after the publish.
+/// Such a post keeps its team's place until it ends, so a team's waiting posts never fill the
+/// memory. A video is read a piece at a time and is not kept. A PDF is too, but still counts.
 fn keeps_files(to: &dyn Publisher, cover: bool, stored: &Media) -> bool {
     let video = |s: &Stored| s.content_type.starts_with("video/");
     (cover && !to.cover_in_publish())
@@ -2831,7 +2831,8 @@ fn media_problem(
 }
 
 /// Each URL's stored file: its type and brain link, and its bytes, read into memory unless it
-/// is a video or the platform fetches it `by_url`.
+/// is a video, a PDF (LinkedIn's upload streams it: up to 100 MB for each account would fill the
+/// memory) or the platform fetches it `by_url`.
 async fn load(
     app: &AppState,
     media: &Media,
@@ -2844,7 +2845,8 @@ async fn load(
         let Some(Ok(s)) = media.get(url) else {
             return Err(media_error(Fail::Storage, n, platform, 0));
         };
-        let bytes = if by_url || s.content_type.starts_with("video/") {
+        let streamed = s.content_type.starts_with("video/") || s.content_type == linkedin::PDF_TYPE;
+        let bytes = if by_url || streamed {
             app.media.blob(s)
         } else {
             match app.media.read(&s.key).await {
