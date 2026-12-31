@@ -236,8 +236,11 @@ cargo run -p socialreins-brain
   the `List-Unsubscribe` headers (`Mailer::send_list`). `start` needs the team's sender
   (`teams.newsletter_sender_*`, copied onto the newsletter; the optional `logo` is a public `https` link, checked in `teams::logo`, never fetched and only ever the escaped `src` of the image above the mail), a test since the last edit and
   `confirm_total` equal to the snapshot's row count (one a team per 24 hours, 5000 recipients).
-  `newsletters::tick` (every minute, own advisory lock held for the claim only) moves up to 50
-  recipients a newsletter `pending` to `sending` with their hit of the cap over all teams
+  `newsletters::tick` (every minute, for up to `ROUND`, own advisory lock held for each claim only) again
+  and again moves a second's worth of recipients, `PER_SECOND` (5) over all newsletters and instances (counted
+  from the hits, as Resend takes 10 requests a second from one account and sign-in mail shares them) and `GENTLE_PER_MINUTE` (50) of a newsletter until its first `GENTLE_MAILS` (500) are
+  a minute old, so its sender has 10 minutes to cancel a mistake, `pending` to
+  `sending` with their hit of the cap over all teams
   (`MAILS_PER_DAY`, `claim`, `SKIP LOCKED`), commits, then `attempt` reads the subscriber again
   (`addressee`, which also makes their unsubscribe token: its hash for lookups, a sealed copy so each
   mail carries the same link) and sends. Any mailer error (`Tried::Trip`) or 5 failed sends in a row

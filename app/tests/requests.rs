@@ -47421,7 +47421,7 @@ mod teams {
                 mod newsletters_api {
                     use super::*;
                     use app::services::newsletters;
-                    use std::sync::atomic::{AtomicU16, Ordering};
+                    use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
                     struct Brain {
                         s: TestServer,
@@ -47431,6 +47431,10 @@ mod teams {
                         seen: Sent,
                         /// What the fake Resend answers; anything but 200 takes no mail.
                         answer: std::sync::Arc<AtomicU16>,
+                        /// Milliseconds until it answers, with the mail taken at once.
+                        slow: std::sync::Arc<AtomicU64>,
+                        /// Where it is.
+                        url: String,
                     }
 
                     /// A brain whose mail goes to a fake Resend, over a database with no
@@ -47440,6 +47444,8 @@ mod teams {
                         let seen = Sent::default();
                         let answer = std::sync::Arc::new(AtomicU16::new(200));
                         let (log, status) = (seen.clone(), answer.clone());
+                        let slow = std::sync::Arc::new(AtomicU64::new(0));
+                        let wait = slow.clone();
                         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                         let url = format!("http://{}/emails", listener.local_addr().unwrap());
                         let base = mock_bluesky().await;
@@ -47466,6 +47472,8 @@ mod teams {
                                 if code == 200 {
                                     log.lock().unwrap().push(body);
                                 }
+                                let wait = wait.load(Ordering::SeqCst);
+                                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
                                 // 418: somebody cancels every newsletter while this mail is
                                 // on its way, and the mail fails.
                                 if code == 418 {
@@ -47488,6 +47496,8 @@ mod teams {
                             state,
                             seen,
                             answer,
+                            slow,
+                            url,
                         }
                     }
 
@@ -47523,11 +47533,12 @@ mod teams {
                             email
                         }
 
-                        /// Lets `team` start another newsletter today.
+                        /// Lets `team` start another newsletter today, in a second with no mail in it yet.
                         async fn another_day(&self, team: &str) {
                             let forget = format!(
                                 "DELETE FROM rate_limit_hits \
-                                 WHERE bucket = 'newsletter:start:team:{team}'"
+                                 WHERE bucket IN ('newsletter:start:team:{team}', \
+                                 'newsletter:mail')"
                             );
                             sql(&self.db, forget).await;
                         }
@@ -48210,6 +48221,308 @@ mod teams {
                         b.tick().await;
                         assert_eq!(shown(s, &owner, &id).await["counts"], counts(4, 0, 0, 0));
                         assert_eq!(b.count(), before + 1, "the third's test mail only");
+                    }
+
+                    /// A started newsletter of a new team to `n` people; the owner's cookie and its id.
+                    async fn sending_to(b: &Brain, n: u64, subject: &str) -> (String, String) {
+                        let (_, owner, _) = user(&b.s, &b.db).await;
+                        let team = current(&b.s, &owner).await["id"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                        sender_on(&b.s, &owner).await;
+                        for _ in 0..n {
+                            b.subscriber(&team, "confirmed").await;
+                        }
+                        let id = tested(&b.s, &owner, subject).await;
+                        // The second starts with nothing mailed in it.
+                        sql(
+                            &b.db,
+                            "DELETE FROM rate_limit_hits WHERE bucket = 'newsletter:mail'".into(),
+                        )
+                        .await;
+                        assert_eq!(start(&b.s, &owner, &id, n).await.status_code(), 200);
+                        (owner, id)
+                    }
+
+                    /// Waits until `n` mails went out while a round runs.
+                    async fn until_mailed(b: &Brain, n: usize) {
+                        for _ in 0..1000 {
+                            if b.count() >= n {
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        panic!("{n} mails never went out");
+                    }
+
+                    /// A round goes on until everybody is mailed, two instances at once included,
+                    /// but never faster than the mail provider's limit allows.
+                    #[tokio::test]
+                    #[serial]
+                    async fn a_round_mails_everybody_once_at_a_safe_pace_and_in_turns() {
+                        let b = brain().await;
+                        let (long_owner, long) = sending_to(&b, 14, "Long").await;
+                        let (short_owner, short) = sending_to(&b, 3, "Short").await;
+                        let tests = b.count();
+                        let (one, two) =
+                            tokio::join!(newsletters::tick(&b.state), newsletters::tick(&b.state));
+                        one.unwrap();
+                        two.unwrap();
+                        let seen = b.seen.lock().unwrap()[tests..].to_vec();
+                        assert_eq!(seen.len(), 17);
+                        let people: std::collections::HashSet<_> =
+                            seen.iter().map(|m| m["to"][0].to_string()).collect();
+                        assert_eq!(people.len(), 17, "nobody twice");
+                        assert!(
+                            seen[..5].iter().any(|m| m["subject"] == "Short"),
+                            "the newer one does not wait for the older"
+                        );
+                        for (owner, id, n) in [(long_owner, long, 14), (short_owner, short, 3)] {
+                            let shown = shown(&b.s, &owner, &id).await;
+                            assert_eq!(shown["status"], "sent");
+                            assert_eq!(shown["counts"], counts(n, n, 0, 0));
+                        }
+                        let busiest = "SELECT max(n) AS n FROM (SELECT (SELECT count(*) \
+                             FROM rate_limit_hits o WHERE o.bucket = h.bucket AND o.created_at \
+                             >= h.created_at AND o.created_at < h.created_at + interval '1 second') \
+                             AS n FROM rate_limit_hits h WHERE h.bucket = 'newsletter:mail') s";
+                        let busiest = Statement::from_string(DbBackend::Postgres, busiest);
+                        let busiest = b.db.query_one_raw(busiest).await.unwrap().unwrap();
+                        let busiest: i64 = busiest.try_get("", "n").unwrap();
+                        assert!(busiest <= 5, "{busiest} mails in one second");
+                    }
+
+                    /// What people do while a round runs holds from the next mail on.
+                    #[tokio::test]
+                    #[serial]
+                    async fn an_unsubscribe_a_rate_limit_and_a_shutdown_stop_a_running_round() {
+                        use app::services::in_flight;
+                        let b = brain().await;
+                        let (owner, id) = sending_to(&b, 14, "Left").await;
+                        let first = b.count() + 5;
+                        tokio::join!(b.tick(), async {
+                            until_mailed(&b, first).await;
+                            let all = "UPDATE subscribers SET unsubscribed_at = now()";
+                            sql(&b.db, all.into()).await;
+                        });
+                        let n = shown(&b.s, &owner, &id).await;
+                        assert_eq!(n["status"], "sent");
+                        assert_eq!(n["counts"]["sent"], 5, "the others were skipped: {n}");
+
+                        let (owner, id) = sending_to(&b, 14, "Limited").await;
+                        let first = b.count() + 5;
+                        tokio::join!(b.tick(), async {
+                            until_mailed(&b, first).await;
+                            b.answer.store(429, Ordering::SeqCst);
+                        });
+                        b.answer.store(200, Ordering::SeqCst);
+                        let n = shown(&b.s, &owner, &id).await;
+                        assert_eq!(n["status"], "paused");
+                        assert_eq!(n["counts"], counts(14, 5, 1, 8), "one try, no more");
+                        assert_eq!(act(&b.s, &owner, &id, "cancel").await.status_code(), 200);
+
+                        let (owner, id) = sending_to(&b, 14, "Deploy").await;
+                        let first = b.count() + 5;
+                        tokio::join!(b.tick(), async {
+                            until_mailed(&b, first).await;
+                            in_flight::stop();
+                        });
+                        b.tick().await;
+                        in_flight::reopen();
+                        assert_eq!(b.count(), first, "nothing starts after the stop");
+                        assert_eq!(
+                            shown(&b.s, &owner, &id).await["counts"],
+                            counts(14, 5, 0, 9)
+                        );
+                        b.tick().await;
+                        assert_eq!(
+                            shown(&b.s, &owner, &id).await["counts"],
+                            counts(14, 14, 0, 0)
+                        );
+                        assert_eq!(b.count(), first + 9, "the next instance mails the rest");
+                    }
+
+                    /// Lets newsletter `id` have mailed `n` more people, `ago` seconds ago.
+                    async fn mailed_before(b: &Brain, id: &str, n: u64, ago: u32) {
+                        let rows = format!(
+                            "INSERT INTO newsletter_recipients (id, newsletter_id, status, \
+                             updated_at) SELECT gen_random_uuid(), '{id}', 'sent', \
+                             now() - interval '{ago} seconds' FROM generate_series(1, {n})"
+                        );
+                        sql(&b.db, rows).await;
+                    }
+
+                    /// A minute goes by for what newsletter `id` has mailed.
+                    async fn a_minute_later(b: &Brain, id: &str) {
+                        let age = format!(
+                            "UPDATE newsletter_recipients SET updated_at = updated_at - \
+                             interval '1 minute' WHERE newsletter_id = '{id}' AND status = 'sent'"
+                        );
+                        sql(&b.db, age).await;
+                    }
+
+                    /// Long enough for a round to mail somebody it should not.
+                    async fn some_time() {
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    }
+
+                    /// 50 a minute at first, whatever else is sending, and a pause or a new
+                    /// instance does not start or end that early.
+                    #[tokio::test]
+                    #[serial]
+                    async fn a_new_newsletter_goes_slowly_beside_another_and_after_a_resume() {
+                        use app::services::in_flight;
+                        let b = brain().await;
+                        let (owner, long) = sending_to(&b, 10, "Long").await;
+                        sending_to(&b, 3, "Short").await;
+                        mailed_before(&b, &long, 445, 120).await;
+                        mailed_before(&b, &long, 48, 5).await;
+                        let first = b.count() + 5;
+                        let (one, two, ()) = tokio::join!(
+                            newsletters::tick(&b.state),
+                            newsletters::tick(&b.state),
+                            async {
+                                until_mailed(&b, first).await;
+                                some_time().await;
+                                in_flight::stop();
+                            }
+                        );
+                        in_flight::reopen();
+                        one.unwrap();
+                        two.unwrap();
+                        assert_eq!(b.count(), first, "2 of the long one, 3 of the short one");
+                        let n = shown(&b.s, &owner, &long).await;
+                        assert_eq!(n["counts"], counts(503, 495, 0, 8));
+
+                        let pause = format!(
+                            "UPDATE newsletters SET status = 'paused', pause_reason = 'x' \
+                             WHERE id = '{long}'"
+                        );
+                        sql(&b.db, pause).await;
+                        let res = act(&b.s, &owner, &long, "resume").await;
+                        assert_eq!(res.status_code(), 200);
+                        tokio::join!(b.tick(), async {
+                            some_time().await;
+                            assert_eq!(b.count(), first, "a resume is no way around it");
+                            a_minute_later(&b, &long).await;
+                        });
+                        assert_eq!(b.count(), first + 8);
+                        assert_eq!(shown(&b.s, &owner, &long).await["status"], "sent");
+                    }
+
+                    /// The faster pace starts when the first 500 mails are a minute old.
+                    #[tokio::test]
+                    #[serial]
+                    async fn a_newsletter_goes_faster_after_its_first_500_mails() {
+                        let b = brain().await;
+                        let (owner, id) = sending_to(&b, 8, "Faster").await;
+                        mailed_before(&b, &id, 500, 5).await;
+                        let before = b.count();
+                        tokio::join!(b.tick(), async {
+                            some_time().await;
+                            assert_eq!(b.count(), before, "the sender still has this minute");
+                            a_minute_later(&b, &id).await;
+                            mailed_before(&b, &id, 60, 1).await;
+                        });
+                        assert_eq!(b.count(), before + 8, "however many this minute had");
+                        assert_eq!(shown(&b.s, &owner, &id).await["status"], "sent");
+                    }
+
+                    /// At the faster pace a cancel holds from the next mail on: only the one on its
+                    /// way still arrives.
+                    #[tokio::test]
+                    #[serial]
+                    async fn a_cancel_in_a_round_lets_one_more_mail_out_at_most() {
+                        let b = brain().await;
+                        let (owner, id) = sending_to(&b, 14, "Wrong").await;
+                        mailed_before(&b, &id, 500, 120).await;
+                        let first = b.count() + 2;
+                        b.slow.store(1000, Ordering::SeqCst);
+                        tokio::join!(b.tick(), async {
+                            until_mailed(&b, first).await;
+                            let res = act(&b.s, &owner, &id, "cancel").await;
+                            assert_eq!(res.status_code(), 200);
+                        });
+                        assert_eq!(b.count(), first);
+                        let n = shown(&b.s, &owner, &id).await;
+                        assert_eq!(n["status"], "cancelled");
+                        assert_eq!(n["counts"], counts(514, 502, 0, 0));
+                    }
+
+                    /// A sign-in mail goes out while a newsletter waits for a slow provider.
+                    #[tokio::test]
+                    #[serial]
+                    async fn a_sign_in_mail_does_not_wait_for_a_newsletter() {
+                        let b = brain().await;
+                        sending_to(&b, 5, "Slow").await;
+                        let first = b.count() + 1;
+                        let email = unique_email();
+                        b.slow.store(1000, Ordering::SeqCst);
+                        tokio::join!(b.tick(), async {
+                            until_mailed(&b, first).await;
+                            let ask = b.s.post("/auth/link").json(&json!({"email": email}));
+                            assert!(ask.await.status_code().is_success());
+                            until_mailed(&b, first + 1).await;
+                            assert_eq!(b.mails(&email).len(), 1, "before the second reader's");
+                        });
+                    }
+
+                    /// A process killed in the middle of a mail, then another one: everybody is
+                    /// mailed, nobody twice.
+                    #[tokio::test]
+                    #[serial]
+                    async fn a_round_cut_by_a_kill_mails_nobody_twice() {
+                        let b = brain().await;
+                        let (owner, id) = sending_to(&b, 8, "Killed").await;
+                        let tests = b.count();
+                        b.slow.store(2000, Ordering::SeqCst);
+                        // The other process is a runtime of its own; dropping it ends its tasks
+                        // and connections where they are.
+                        let url = b.url.clone();
+                        let (kill, killed) = tokio::sync::oneshot::channel::<()>();
+                        let process = std::thread::spawn(move || {
+                            let rt = tokio::runtime::Runtime::new().unwrap();
+                            rt.block_on(async {
+                                let mut config = Config::from_env().expect("test config");
+                                config.mailer =
+                                    app::mail::Mailer::resend_at(&url, "re_test", "b@example.com")
+                                        .unwrap();
+                                let db = app::connect(&config).await.unwrap();
+                                let state = AppState::new(db, &config);
+                                let _app = app::bootstrap::front_blocking(state.clone(), &config);
+                                tokio::select! {
+                                    _ = newsletters::tick(&state) => {}
+                                    _ = killed => {}
+                                }
+                            });
+                            rt.shutdown_background();
+                        });
+                        until_mailed(&b, tests + 1).await;
+                        kill.send(()).unwrap();
+                        tokio::task::spawn_blocking(|| process.join().unwrap())
+                            .await
+                            .unwrap();
+                        b.slow.store(0, Ordering::SeqCst);
+                        b.tick().await;
+                        let n = shown(&b.s, &owner, &id).await;
+                        assert_eq!(n["status"], "sending", "the dead one's five are left alone");
+                        assert_eq!(n["counts"], counts(8, 3, 0, 5));
+                        let age = "UPDATE newsletter_recipients SET updated_at = updated_at - \
+                                   interval '16 minutes' WHERE status IN ('sending', 'mailing')";
+                        sql(&b.db, age.into()).await;
+                        b.tick().await;
+                        let n = shown(&b.s, &owner, &id).await;
+                        assert_eq!(n["status"], "sent");
+                        assert_eq!(
+                            n["counts"],
+                            counts(8, 7, 1, 0),
+                            "one may have arrived: it did"
+                        );
+                        let seen = b.seen.lock().unwrap()[tests..].to_vec();
+                        let people: std::collections::HashSet<_> =
+                            seen.iter().map(|m| m["to"][0].to_string()).collect();
+                        assert_eq!((seen.len(), people.len()), (8, 8));
                     }
 
                     #[tokio::test]
