@@ -211,6 +211,12 @@ pub trait Publisher: Send + Sync {
         Err(PublishError::Failed("This platform cannot repost.".into()))
     }
 
+    /// A repost is a state of the original, not a post of its own: doing it again makes nothing
+    /// and one undo takes it all back.
+    fn repost_once(&self) -> bool {
+        false
+    }
+
     /// Undoes a repost and never touches the original: `repost_id` as `repost` gave it,
     /// `original_id` the reposted post's.
     async fn unrepost(
@@ -693,6 +699,10 @@ impl Publisher for X {
     }
 
     fn reposts(&self) -> bool {
+        true
+    }
+
+    fn repost_once(&self) -> bool {
         true
     }
 
@@ -1191,6 +1201,10 @@ impl Publisher for Mastodon {
     }
 
     fn reposts(&self) -> bool {
+        true
+    }
+
+    fn repost_once(&self) -> bool {
         true
     }
 
@@ -3510,6 +3524,20 @@ async fn send_repost(
     }
 }
 
+/// Whether a repost of `original` by `account` is up.
+async fn reposted(
+    db: &DatabaseConnection,
+    account: &SocialAccount,
+    original: &Remote,
+) -> Result<bool, DbErr> {
+    let stmt = sql(
+        "SELECT 1 AS up FROM post_targets WHERE social_account_id = $1 AND status = 'published' \
+         AND share = 'repost' AND shared_id = $2 LIMIT 1",
+        vec![account.id.into(), original.id.clone().into()],
+    );
+    Ok(db.query_one_raw(stmt).await?.is_some())
+}
+
 /// Post `number` of the team as it is up on `account`: the post itself, or the one of its group
 /// for this network. A target that is itself a repost stands for what it reposted.
 async fn mentioned(
@@ -3802,6 +3830,18 @@ async fn publish_claimed(
     let bare = own_body.trim().is_empty() && media.is_empty() && thread.is_empty();
     let reposting = original.as_ref().filter(|_| bare && publisher.reposts());
     let quoting = original.as_ref().filter(|_| !bare && publisher.quotes());
+    // Where a second repost makes nothing (X, Mastodon), it would still be billed and shown as
+    // published, and one take down would undo both.
+    if let Some(original) = reposting.filter(|_| publisher.repost_once()) {
+        if reposted(db, &account, original).await? {
+            let msg = format!(
+                "Nothing was posted: this account has already reposted post #{}. \
+                 Take that repost down to repost it again.",
+                number.unwrap_or_default()
+            );
+            return fail_target(db, id, &msg).await;
+        }
+    }
     if let Some(number) = number.filter(|_| bare && reposting.is_none() && resumed.is_none()) {
         let why = match original {
             Some(_) => format!("{} cannot repost it", publisher.name()),
