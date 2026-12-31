@@ -51,6 +51,10 @@ const WAIT_STEPS: u32 = 72;
 /// Steps of `poll_every` each extra check for a large video adds (`extra_polls`; the target's
 /// limit grows by 50 seconds each, `publish::patience`).
 const EXTRA_STEPS: u32 = 9;
+/// Steps of `poll_every` a Facebook Reel is waited for after its upload: 4 minutes, and 50 seconds
+/// for each extra check of a large video.
+const REEL_STEPS: u32 = 48;
+const REEL_EXTRA_STEPS: u32 = 10;
 /// Times a cover is sent to a Reel that Facebook says does not exist, with 1, 2, ... times
 /// `poll_every` between them (30 seconds in all).
 const COVER_TRIES: u32 = 4;
@@ -349,6 +353,18 @@ fn page(v: &Value) -> Option<Page> {
         picture_url: text(&v["picture"]["data"]["url"]),
         instagram,
     })
+}
+
+/// The wait after the `made`th check of a Reel that is not ready, with `left` until brain gives
+/// up; None ends it. With `poll_every` at 5 seconds it is 2 seconds, then half a second more each
+/// time, up to 10, so a Reel that is ready soon goes out soon. The last check is at the end of
+/// `left`, or later when `POLLS` checks were not made by then.
+fn reel_wait(poll_every: Duration, made: u32, left: Duration) -> Option<Duration> {
+    let wait = poll_every * (made + 3).min(20) / 10;
+    if !left.is_zero() {
+        return Some(wait.min(left));
+    }
+    (made < POLLS).then_some(wait)
 }
 
 impl Meta {
@@ -706,9 +722,10 @@ impl Meta {
         self.send(upload, None, None, "Upload")
             .await
             .map_err(super::before_post)?;
-        // A large video gets more checks (`extra_polls`), each after the longest wait.
-        let polls = POLLS + super::extra_polls();
-        for i in 1..=polls {
+        // A large video gets more time (`extra_polls`).
+        let steps = REEL_STEPS + REEL_EXTRA_STEPS * super::extra_polls();
+        let until = tokio::time::Instant::now() + self.poll_every * steps;
+        for i in 1.. {
             let got = self
                 .get(&video, token, &[("fields", "status")], "Status")
                 .await
@@ -737,9 +754,11 @@ impl Meta {
                 self.post(&path, token, &form, "Publish").await?;
                 return Ok(video);
             }
-            if i < polls {
-                super::idle(self.poll_every * i.min(POLLS)).await;
-            }
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            let Some(wait) = reel_wait(self.poll_every, i, left) else {
+                break;
+            };
+            super::idle(wait).await;
         }
         Err(failed(
             "Facebook did not finish receiving the video in time.",
@@ -1670,6 +1689,82 @@ mod tests {
         // Without a trial the same refusal is a missing permission, as before.
         let got = m.publish_instagram("1", "tok", "hi", &items, None).await;
         assert!(matches!(got, Err(PostError::Denied)), "{:?}", got.err());
+    }
+
+    #[test]
+    fn reel_checks_start_close_together_and_end_at_the_bound() {
+        let every = Duration::from_secs(5);
+        let mut left = every * REEL_STEPS;
+        let mut waits = Vec::new();
+        while let Some(wait) = reel_wait(every, waits.len() as u32 + 1, left) {
+            left -= wait;
+            waits.push(wait.as_secs_f64());
+        }
+        assert_eq!(waits[..4], [2.0, 2.5, 3.0, 3.5]);
+        assert!(waits.iter().all(|w| *w <= 10.0), "{waits:?}");
+        assert_eq!(waits.iter().sum::<f64>(), 240.0);
+        // 32 checks at most: the first, and one after each wait.
+        assert_eq!(waits.len(), 31);
+        // A bound that has already passed still leaves the least number of checks.
+        assert!(reel_wait(every, POLLS - 1, Duration::ZERO).is_some());
+        assert!(reel_wait(every, POLLS, Duration::ZERO).is_none());
+    }
+
+    /// A Reel is finished (published) once and only when Meta has the file; one that never gets
+    /// there is given up and never published.
+    #[tokio::test]
+    async fn a_slow_reel_is_published_once_and_a_stuck_one_never() {
+        use axum::{extract::Form, routing::get, routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (slow, published) in [(6, 1), (usize::MAX, 0)] {
+            let checks = std::sync::Arc::new(AtomicUsize::new(0));
+            let finished = std::sync::Arc::new(AtomicUsize::new(0));
+            let (seen, ends) = (checks.clone(), finished.clone());
+            type Fields = std::collections::HashMap<String, String>;
+            let router =
+                Router::new()
+                    .route(
+                        "/v1.0/{page}/video_reels",
+                        post(move |Form(form): Form<Fields>| {
+                            if form["upload_phase"] == "finish" {
+                                ends.fetch_add(1, Ordering::SeqCst);
+                            }
+                            async { Json(json!({"video_id": "55", "success": true})) }
+                        }),
+                    )
+                    .route(
+                        "/video-upload/v1.0/{id}",
+                        post(|| async { Json(json!({"success": true})) }),
+                    )
+                    .route(
+                        "/v1.0/{id}",
+                        get(move || {
+                            let done = seen.fetch_add(1, Ordering::SeqCst) >= slow;
+                            let phase = if done { "complete" } else { "in_progress" };
+                            async move {
+                                Json(json!({"status": {"uploading_phase": {"status": phase}}}))
+                            }
+                        }),
+                    );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            crate::http::task::spawn(async move { axum::serve(listener, router).await });
+            let mut m = Meta::new(None, "v1.0").unwrap();
+            m.graph_url = base.clone();
+            m.rupload_url = base;
+            m.poll_every = Duration::from_millis(5);
+            let items = [Item {
+                url: "https://x.test/v.mp4",
+                video: true,
+                alt: "",
+            }];
+            let got = m.publish_facebook("1", "tok", "hi", &items).await;
+            assert_eq!(got.is_ok(), published == 1, "{:?}", got.err());
+            assert_eq!(finished.load(Ordering::SeqCst), published);
+            if published == 1 {
+                assert_eq!(checks.load(Ordering::SeqCst), slow + 1);
+            }
+        }
     }
 
     #[tokio::test]
