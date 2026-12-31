@@ -19926,8 +19926,17 @@ mod teams {
                     let images = sent["content"]["multiImage"]["images"].as_array().unwrap();
                     assert_eq!(images.len(), 2);
                     assert_ne!(images[0]["id"], images[1]["id"]);
-                    let sizes: Vec<usize> =
-                        UPLOADS.lock().unwrap()[ups..].iter().map(|u| u.1).collect();
+                    // They go up side by side, so each is found by its own upload address.
+                    let uploads = UPLOADS.lock().unwrap()[ups..].to_vec();
+                    assert_eq!(uploads.len(), 2);
+                    let sizes: Vec<usize> = images
+                        .iter()
+                        .map(|i| {
+                            let n = i["id"].as_str().unwrap().rsplit(':').next().unwrap();
+                            let path = format!("/upload/img/{n}");
+                            uploads.iter().find(|u| u.0 == path).unwrap().1
+                        })
+                        .collect();
                     assert_eq!(sizes, [64, 48]);
                 }
 
