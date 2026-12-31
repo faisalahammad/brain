@@ -51285,7 +51285,7 @@ mod teams {
                         checked > Utc::now() - Duration::minutes(1),
                         "the round checked it"
                     );
-                    // The scheduler leaves a feed checked in the last 15 minutes alone, and one
+                    // The scheduler leaves a feed checked in the last 10 minutes alone, and one
                     // switched off.
                     blog.put("now", rss(&[("n2", "Later", ""), ("now", "now", "")]));
                     reader::tick(&state).await.unwrap();
@@ -51305,6 +51305,30 @@ mod teams {
                     let all = posts(&s, &owner).await;
                     assert_eq!(all.len(), 5);
                     assert_eq!(all[4]["body"], "Later\nhttps://blog.example/n2");
+                }
+
+                #[tokio::test]
+                #[serial]
+                async fn every_round_checks_every_feed_and_a_restart_does_not() {
+                    let (s, db, state, blog) = on_blog().await;
+                    let (owner, team_id, _) = owner_with_account(&s, &db).await;
+                    let set = default_set(&db, &team_id).await.to_string();
+                    blog.put("a", rss(&[]));
+                    let id = added(&s, &owner, input(&blog.url("a"), &set, "draft")).await;
+                    // (seconds since the check, whether a round checks it again): rounds start
+                    // every 900 seconds, and a feed is stamped up to 300 seconds into its round.
+                    for (age, due) in [(899, true), (870, true), (610, true), (590, false)] {
+                        let back = format!(
+                            "UPDATE feeds SET last_checked_at = now() - interval '{age} seconds' \
+                             WHERE id = '{id}'"
+                        );
+                        sql(&db, back).await;
+                        reader::tick(&state).await.unwrap();
+                        let f = feed(&s, &owner, &id).await;
+                        let at: DateTime<Utc> =
+                            f["last_checked_at"].as_str().unwrap().parse().unwrap();
+                        assert_eq!(at > Utc::now() - Duration::minutes(1), due, "{age}");
+                    }
                 }
 
                 #[tokio::test]
