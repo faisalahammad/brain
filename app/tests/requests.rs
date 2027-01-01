@@ -21732,6 +21732,14 @@ mod teams {
                     // The web app has both.
                     assert_eq!(list(&s, &cookie).await.len(), 1);
                     assert_eq!(get_post(&s, &cookie, id).await["status"], "published");
+                    let web = req(&s, Method::GET, "/v1/analytics", &cookie).await;
+                    web.assert_status_ok();
+                    assert_eq!(web.json::<Value>()["totals"]["posts"], 1);
+
+                    // Nor is it counted in a token's analytics.
+                    let numbers = read(&s, &secret, "/v1/analytics").await;
+                    assert_eq!(numbers["totals"]["posts"], 0, "{numbers}");
+                    assert!(!numbers.to_string().contains("youtube"), "{numbers}");
 
                     assert_eq!(read(&s, &secret, "/v1/connections").await, json!([]));
                     let sets = read(&s, &secret, "/v1/social-sets").await;
@@ -54746,14 +54754,15 @@ mod teams {
                     let ro = json!({"name": "ro", "read_only": true});
                     let ro = secret(make_token(&s, &cookie, ro).await);
                     let res = bearer(&s, Method::GET, "/v1/analytics", &ro).await;
-                    // Every post counts for a token; YouTube's numbers do not.
-                    assert_eq!(res.json::<Value>()["totals"], sums(4, 5, 1, 2, 0));
+                    // A token counts no YouTube post (Developer Policies III.I.15).
+                    assert_eq!(res.json::<Value>()["totals"], sums(3, 5, 1, 2, 0));
                     let cm = json!({"name": "cm", "social_set_id": clients});
                     let cm = secret(make_token(&s, &cookie, cm).await);
                     for query in [String::new(), of(&set)] {
                         let path = format!("/v1/analytics{query}");
                         let res = bearer(&s, Method::GET, &path, &cm).await;
-                        assert_eq!(res.json::<Value>()["totals"], sums(1, 0, 0, 0, 0));
+                        // Its set holds the YouTube post alone.
+                        assert_eq!(res.json::<Value>()["totals"], sums(0, 0, 0, 0, 0));
                     }
 
                     let (err, v) = call(
